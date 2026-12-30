@@ -1,3 +1,19 @@
+diff --git a/src/mainImpl.ts b/src/mainImpl.ts
+index 7ef6ea6d..8aec5514 100644
+--- a/src/mainImpl.ts
++++ b/src/mainImpl.ts
+@@ -411,6 +411,11 @@ function configureCommandlineSwitchesSync(cliArgs: NativeParsedArgs) {
+ 	// use up to 2
+ 	app.commandLine.appendSwitch('max-active-webgl-contexts', '32');
+ 
++	// Projects load in hidden views. By default their renderer processes run at
++	// background priority, which can starve them on a busy machine until opening
++	// the project times out.
++	app.commandLine.appendSwitch('disable-renderer-backgrounding');
++
+ 	return argvConfig;
+ }
+ 
 diff --git a/src/vs/code/electron-main/app.ts b/src/vs/code/electron-main/app.ts
 index 7b261981..493a261c 100644
 --- a/src/vs/code/electron-main/app.ts
