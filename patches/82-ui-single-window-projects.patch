@@ -1,0 +1,1914 @@
+diff --git a/src/vs/code/electron-main/app.ts b/src/vs/code/electron-main/app.ts
+index 7b261981..493a261c 100644
+--- a/src/vs/code/electron-main/app.ts
++++ b/src/vs/code/electron-main/app.ts
+@@ -389,6 +389,12 @@ export class CodeApplication extends Disposable {
+ 				return false;
+ 			}
+ 
++			// A retained project is a registered workbench, even though its contents belongs to a child view.
++			const project = details.webContents && this.windowsMainService.getWindowByWebContents(details.webContents);
++			if (project?.projectHost && project.workbenchContents?.mainFrame.processId === frame.processId) {
++				return true;
++			}
++
+ 			// Check to see if the request comes from one of the main windows (or shared process) and not from embedded content
+ 			const windows = getAllWindowsExcludingOffscreen();
+ 			for (const window of windows) {
+@@ -413,7 +419,7 @@ export class CodeApplication extends Disposable {
+ 			// Check to see if the request comes from one of the main editor windows.
+ 			for (const window of this.windowsMainService.getWindows()) {
+ 				if (window.win) {
+-					if (frame.processId === window.win.webContents.mainFrame.processId) {
++					if (frame.processId === (window.workbenchContents ?? window.win.webContents).mainFrame.processId) {
+ 						return true;
+ 					}
+ 				}
+diff --git a/src/vs/platform/browserView/electron-main/browserView.ts b/src/vs/platform/browserView/electron-main/browserView.ts
+index 816bcf71..f6667282 100644
+--- a/src/vs/platform/browserView/electron-main/browserView.ts
++++ b/src/vs/platform/browserView/electron-main/browserView.ts
+@@ -172,6 +172,7 @@ export class BrowserView extends Disposable {
+ 		if (!this._ownerWindow) {
+ 			throw new Error(`Window with ID ${host.windowId} not found`);
+ 		}
++		this._currentWindow = this._ownerWindow;
+ 		this._register(this._ownerWindow.onDidClose(() => this.dispose()));
+ 		this._register(this._ownerWindow.onWillLoad((e) => {
+ 			if (e.reason === LoadReason.LOAD) {
+@@ -183,6 +184,12 @@ export class BrowserView extends Disposable {
+ 
+ 		this._view.setVisible(false);
+ 		this._ownerWindow.win?.contentView.addChildView(this._view);
++		this._register(this.windowsMainService.onDidSelectProject(({ previous, current }) => {
++			const window = this._currentWindow ?? this._ownerWindow;
++			if (window === previous || window === current) {
++				this.updateViewVisibility();
++			}
++		}));
+ 
+ 		this._view.webContents.setWindowOpenHandler((details) => {
+ 			if (this.presentation === BrowserViewPresentation.Unlisted) {
+@@ -685,7 +692,7 @@ export class BrowserView extends Disposable {
+ 	 * Update the layout bounds of this view
+ 	 */
+ 	layout(bounds: IBrowserViewBounds): void {
+-		if (this._currentWindow?.win?.id !== bounds.windowId) {
++		if ((this._currentWindow ?? this._ownerWindow).id !== bounds.windowId) {
+ 			const newWindow = this._windowById(bounds.windowId);
+ 			if (newWindow) {
+ 				this._currentWindow?.win?.contentView.removeChildView(this._view);
+@@ -708,9 +715,7 @@ export class BrowserView extends Disposable {
+ 		});
+ 
+ 		this._hasBeenLaidOut = true;
+-		if (this._wantsVisibility && !this._view.getVisible()) {
+-			this._view.setVisible(true);
+-		}
++		this.updateViewVisibility();
+ 	}
+ 
+ 	setBrowserZoomIndex(zoomIndex: number): void {
+@@ -729,17 +734,22 @@ export class BrowserView extends Disposable {
+ 
+ 		// If the view is focused, pass focus back to the window when hiding
+ 		if (!visible && this._view.webContents.isFocused()) {
+-			this._currentWindow?.win?.webContents.focus();
+-		}
+-
+-		if (this._hasBeenLaidOut || !visible) {
+-			this._view.setVisible(visible);
++			const window = this._currentWindow ?? this._ownerWindow;
++			(window.workbenchContents ?? window.win?.webContents)?.focus();
+ 		}
+ 
+ 		this._wantsVisibility = visible;
++		this.updateViewVisibility();
+ 		this._onDidChangeVisibility.fire({ visible });
+ 	}
+ 
++	private updateViewVisibility(): void {
++		const window = this._currentWindow ?? this._ownerWindow;
++		const nativeWindow = window.win;
++		const active = nativeWindow && this.windowsMainService.getActiveWorkbench(nativeWindow);
++		this._view.setVisible(this._wantsVisibility && this._hasBeenLaidOut && (!active || active === window));
++	}
++
+ 	/**
+ 	 * Get captured console logs.
+ 	 */
+diff --git a/src/vs/platform/lifecycle/electron-main/lifecycleMainService.ts b/src/vs/platform/lifecycle/electron-main/lifecycleMainService.ts
+index f039180c..2f5119b9 100644
+--- a/src/vs/platform/lifecycle/electron-main/lifecycleMainService.ts
++++ b/src/vs/platform/lifecycle/electron-main/lifecycleMainService.ts
+@@ -127,11 +127,14 @@ export interface ILifecycleMainService {
+ 	 * with so that listeners know for sure that the window will close without veto.
+ 	 */
+ 	readonly onBeforeCloseWindow: Event<ICodeWindow>;
++	readonly onWillAttemptCloseWindow: Event<ICodeWindow>;
++	readonly onDidVetoWindowClose: Event<ICodeWindow>;
++	isWindowClosing(window: ICodeWindow): boolean;
+ 
+ 	/**
+ 	 * Make a `ICodeWindow` known to the lifecycle main service.
+ 	 */
+-	registerWindow(window: ICodeWindow): void;
++	registerWindow(window: ICodeWindow, getProjects?: () => ICodeWindow[], getActiveProject?: () => ICodeWindow): void;
+ 
+ 	/**
+ 	 * Make a `IAuxiliaryWindow` known to the lifecycle main service.
+@@ -227,6 +230,15 @@ export class LifecycleMainService extends Disposable implements ILifecycleMainSe
+ 
+ 	private readonly _onBeforeCloseWindow = this._register(new Emitter<ICodeWindow>());
+ 	readonly onBeforeCloseWindow = this._onBeforeCloseWindow.event;
++	private readonly _onWillAttemptCloseWindow = this._register(new Emitter<ICodeWindow>());
++	readonly onWillAttemptCloseWindow = this._onWillAttemptCloseWindow.event;
++	private readonly _onDidVetoWindowClose = this._register(new Emitter<ICodeWindow>());
++	readonly onDidVetoWindowClose = this._onDidVetoWindowClose.event;
++	private readonly closingWindows = new Set<number>();
++
++	isWindowClosing(window: ICodeWindow): boolean {
++		return this.closingWindows.has((window.projectHost ?? window).id);
++	}
+ 
+ 	private _quitRequested = false;
+ 	get quitRequested(): boolean { return this._quitRequested; }
+@@ -418,7 +430,13 @@ export class LifecycleMainService extends Disposable implements ILifecycleMainSe
+ 		await barrier.wait();
+ 	}
+ 
+-	registerWindow(window: ICodeWindow): void {
++	registerWindow(window: ICodeWindow, getProjects: () => ICodeWindow[] = () => [], getActiveProject: () => ICodeWindow = () => window): void {
++		if (window.projectHost) {
++			const loadListener = window.onWillLoad(e => this._onWillLoadWindow.fire({ window, workspace: e.workspace, reason: e.reason }));
++			Event.once(window.onDidClose)(() => loadListener.dispose());
++			return;
++		}
++
+ 		const windowListeners = new DisposableStore();
+ 
+ 		// track window count
+@@ -441,9 +459,17 @@ export class LifecycleMainService extends Disposable implements ILifecycleMainSe
+ 
+ 			// Otherwise prevent unload and handle it from window
+ 			e.preventDefault();
+-			this.unload(window, UnloadReason.CLOSE).then(veto => {
++			if (this.closingWindows.has(windowId)) {
++				return;
++			}
++			this.closingWindows.add(windowId);
++			this._onWillAttemptCloseWindow.fire(window);
++			const unload = getProjects().length ? this.unloadProjectWindow(window, getProjects, getActiveProject()) : this.unload(window, UnloadReason.CLOSE);
++			unload.then(veto => {
+ 				if (veto) {
+ 					this.windowToCloseRequest.delete(windowId);
++					this.closingWindows.delete(windowId);
++					this._onDidVetoWindowClose.fire(window);
+ 					return;
+ 				}
+ 
+@@ -458,6 +484,7 @@ export class LifecycleMainService extends Disposable implements ILifecycleMainSe
+ 			});
+ 		}));
+ 		windowListeners.add(Event.fromNodeEventEmitter<electron.Event>(win, 'closed')(() => {
++			this.closingWindows.delete(window.id);
+ 			this.trace(`Lifecycle#window.on('closed') - window ID ${window.id}`);
+ 
+ 			// update window count
+@@ -555,6 +582,30 @@ export class LifecycleMainService extends Disposable implements ILifecycleMainSe
+ 		return false;
+ 	}
+ 
++	private async unloadProjectWindow(host: ICodeWindow, getProjects: () => ICodeWindow[], active: ICodeWindow): Promise<boolean> {
++		const reason = this._quitRequested ? UnloadReason.QUIT : UnloadReason.CLOSE;
++		// Ask every workbench before committing any to shutdown. A veto must leave the group usable.
++		const checked = new Set<ICodeWindow>();
++		let window: ICodeWindow | undefined;
++		while ((window = [active, host, ...getProjects()].find(candidate => candidate.isReady && candidate.win && !checked.has(candidate)))) {
++			checked.add(window);
++			// A workbench may use an in-renderer dialog to ask what to do with dirty editors.
++			window.focus();
++			if (await this.onBeforeUnloadWindowInRenderer(window, reason)) {
++				for (const approved of checked) {
++					if (approved !== window) {
++						approved.send('vscode:onUnloadCanceled');
++					}
++				}
++				return this.handleWindowUnloadVeto(true);
++			}
++		}
++
++		active.focus();
++		await Promise.all([...checked].filter(window => window.win).map(window => this.onWillUnloadWindowInRenderer(window, reason)));
++		return false;
++	}
++
+ 	private handleWindowUnloadVeto(veto: boolean): boolean {
+ 		if (!veto) {
+ 			return false; // no veto
+diff --git a/src/vs/platform/menubar/electron-main/menubar.ts b/src/vs/platform/menubar/electron-main/menubar.ts
+index a3f53de0..fd51fa07 100644
+--- a/src/vs/platform/menubar/electron-main/menubar.ts
++++ b/src/vs/platform/menubar/electron-main/menubar.ts
+@@ -789,7 +789,7 @@ export class Menubar extends Disposable {
+ 			}
+ 		}
+ 
+-		const activeWindow = activeBrowserWindow ? this.windowsMainService.getWindowById(activeBrowserWindow.id) : undefined;
++		const activeWindow = activeBrowserWindow ? this.windowsMainService.getActiveWorkbench(activeBrowserWindow) : undefined;
+ 		if (activeWindow) {
+ 			this.logService.trace('menubar#runActionInRenderer', invocation);
+ 
+diff --git a/src/vs/platform/native/common/native.ts b/src/vs/platform/native/common/native.ts
+index 05f48ad4..c06b2e41 100644
+--- a/src/vs/platform/native/common/native.ts
++++ b/src/vs/platform/native/common/native.ts
+@@ -237,6 +237,22 @@ export interface INativeSystemWideKeybindingResult {
+ 	readonly failed: string[];
+ }
+ 
++export interface IProjectWindow {
++	readonly folder?: string;
++	readonly label: string;
++	readonly selected: boolean;
++}
++
++export interface IProjectWindows {
++	readonly hostId: number;
++	readonly projects: readonly IProjectWindow[];
++}
++
++export interface IProjectSelection {
++	readonly hostId: number;
++	readonly folder?: string;
++}
++
+ export interface ICommonNativeHostService {
+ 
+ 	readonly _serviceBrand: undefined;
+@@ -251,6 +267,8 @@ export interface ICommonNativeHostService {
+ 	readonly onDidUnmaximizeWindow: Event<number>;
+ 
+ 	readonly onDidFocusMainWindow: Event<number>;
++	readonly onDidChangeProjectWindows: Event<number>;
++	readonly onDidChangeProjectSelection: Event<IProjectSelection>;
+ 	readonly onDidBlurMainWindow: Event<number>;
+ 
+ 	readonly onDidChangeWindowFullScreen: Event<{ windowId: number; fullscreen: boolean }>;
+@@ -287,6 +305,11 @@ export interface ICommonNativeHostService {
+ 	getActiveWindowPosition(): Promise<IRectangle | undefined>;
+ 	getNativeWindowHandle(windowId: number): Promise<VSBuffer | undefined>;
+ 
++	getProjectWindows(): Promise<IProjectWindows | undefined>;
++	notifyProjectIdle(): Promise<void>;
++	addProjectWindow(): Promise<void>;
++	selectProjectWindow(folder: string | undefined): Promise<void>;
++
+ 	openWindow(options?: IOpenEmptyWindowOptions): Promise<void>;
+ 	openWindow(toOpen: IWindowOpenable[], options?: IOpenWindowOptions): Promise<void>;
+ 
+diff --git a/src/vs/platform/native/electron-main/auth.ts b/src/vs/platform/native/electron-main/auth.ts
+index fa2e9b47..58638de8 100644
+--- a/src/vs/platform/native/electron-main/auth.ts
++++ b/src/vs/platform/native/electron-main/auth.ts
+@@ -266,7 +266,7 @@ export class ProxyAuthService extends Disposable implements IProxyAuthService {
+ 			const proxyAuthResponseHandler = async (event: ElectronEvent, channel: string, reply: Credentials & { remember: boolean } | undefined /* canceled */) => {
+ 				if (channel === payload.replyChannel) {
+ 					this.logService.trace(`auth#doResolveProxyCredentials - exit - received credentials from window ${window.id}`);
+-					window.win?.webContents.off('ipc-message', proxyAuthResponseHandler);
++					(window.workbenchContents ?? window.win?.webContents)?.off('ipc-message', proxyAuthResponseHandler);
+ 
+ 					// We got credentials from the window
+ 					if (reply) {
+@@ -301,7 +301,7 @@ export class ProxyAuthService extends Disposable implements IProxyAuthService {
+ 				}
+ 			};
+ 
+-			window.win?.webContents.on('ipc-message', proxyAuthResponseHandler);
++			(window.workbenchContents ?? window.win?.webContents)?.on('ipc-message', proxyAuthResponseHandler);
+ 		});
+ 
+ 		// Remember credentials for the session in case
+diff --git a/src/vs/platform/native/electron-main/nativeHostMainService.ts b/src/vs/platform/native/electron-main/nativeHostMainService.ts
+index 657345f1..75b9a6d5 100644
+--- a/src/vs/platform/native/electron-main/nativeHostMainService.ts
++++ b/src/vs/platform/native/electron-main/nativeHostMainService.ts
+@@ -119,10 +119,17 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 				Event.map(this.auxiliaryWindowsMainService.onDidChangeAlwaysOnTop, e => ({ windowId: e.window.id, alwaysOnTop: e.alwaysOnTop }))
+ 			);
+ 
+-			this.onDidBlurMainWindow = Event.filter(Event.fromNodeEventEmitter(app, 'browser-window-blur', (event, window: BrowserWindow) => window.id), windowId => !!this.windowsMainService.getWindowById(windowId));
++			this.onDidChangeProjectWindows = windowsMainService.onDidChangeProjectWindows;
++			this.onDidChangeProjectSelection = windowsMainService.onDidChangeProjectSelection;
++			const workbenchFocusEvent = (name: 'browser-window-blur' | 'browser-window-focus') => Event.map(
++				Event.filter(Event.fromNodeEventEmitter(app, name, (_event, window: BrowserWindow) => this.windowsMainService.getActiveWorkbench(window)), window => !!window),
++				window => window!.id
++			);
++			this.onDidBlurMainWindow = Event.any(workbenchFocusEvent('browser-window-blur'), Event.map(windowsMainService.onDidSelectProject, e => e.previous.id));
+ 			this.onDidFocusMainWindow = Event.any(
+ 				Event.map(Event.filter(Event.map(this.windowsMainService.onDidChangeWindowsCount, () => this.windowsMainService.getLastActiveWindow()), window => !!window), window => window!.id),
+-				Event.filter(Event.fromNodeEventEmitter(app, 'browser-window-focus', (event, window: BrowserWindow) => window.id), windowId => !!this.windowsMainService.getWindowById(windowId))
++				workbenchFocusEvent('browser-window-focus'),
++				Event.map(windowsMainService.onDidSelectProject, e => e.current.id)
+ 			);
+ 
+ 			this.onDidBlurMainOrAuxiliaryWindow = Event.any(
+@@ -200,6 +207,8 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 
+ 	readonly onDidBlurMainWindow: Event<number>;
+ 	readonly onDidFocusMainWindow: Event<number>;
++	readonly onDidChangeProjectWindows: Event<number>;
++	readonly onDidChangeProjectSelection: ICommonNativeHostService['onDidChangeProjectSelection'];
+ 
+ 	readonly onDidBlurMainOrAuxiliaryWindow: Event<number>;
+ 	readonly onDidFocusMainOrAuxiliaryWindow: Event<number>;
+@@ -322,6 +331,36 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 		return undefined;
+ 	}
+ 
++	async getProjectWindows(windowId: number | undefined) {
++		return windowId === undefined ? undefined : this.windowsMainService.getProjectWindows(windowId);
++	}
++
++	async notifyProjectIdle(windowId: number | undefined): Promise<void> {
++		if (windowId !== undefined) {
++			this.windowsMainService.notifyProjectIdle(windowId);
++		}
++	}
++
++	async addProjectWindow(windowId: number | undefined): Promise<void> {
++		if (windowId === undefined || !this.windowsMainService.getProjectWindows(windowId)) {
++			return;
++		}
++		const window = this.windowsMainService.getWindowById(windowId);
++		const result = await this.dialogMainService.showOpenDialog({
++			title: localize('addProjectWindow', "Add Project"),
++			properties: ['openDirectory']
++		}, window?.win ?? undefined);
++		if (!result.canceled && result.filePaths[0]) {
++			await this.windowsMainService.selectProjectWindow(windowId, result.filePaths[0]);
++		}
++	}
++
++	async selectProjectWindow(windowId: number | undefined, folder: string | undefined): Promise<void> {
++		if (windowId !== undefined) {
++			await this.windowsMainService.selectProjectWindow(windowId, folder);
++		}
++	}
++
+ 	openWindow(windowId: number | undefined, options?: IOpenEmptyWindowOptions): Promise<void>;
+ 	openWindow(windowId: number | undefined, toOpen: IWindowOpenable[], options?: IOpenWindowOptions): Promise<void>;
+ 	openWindow(windowId: number | undefined, arg1?: IOpenEmptyWindowOptions | IWindowOpenable[], arg2?: IOpenWindowOptions): Promise<void> {
+@@ -535,7 +574,7 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 
+ 		this.logService.trace(`Setting background throttling for window ${windowId} to '${allowed}'`);
+ 
+-		window?.win?.webContents?.setBackgroundThrottling(allowed);
++		(window?.workbenchContents ?? window?.win?.webContents)?.setBackgroundThrottling(allowed);
+ 	}
+ 
+ 	//#endregion
+@@ -957,7 +996,7 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 
+ 	async getScreenshot(windowId: number | undefined, rect?: IRectangle, options?: INativeHostOptions): Promise<VSBuffer | undefined> {
+ 		const window = this.windowById(options?.targetWindowId, windowId);
+-		const captured = await window?.win?.webContents.capturePage(rect);
++		const captured = await (window?.workbenchContents ?? window?.win?.webContents)?.capturePage(rect);
+ 
+ 		const buf = captured?.toJPEG(95);
+ 		return buf && VSBuffer.wrap(buf);
+@@ -1046,7 +1085,7 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 
+ 	async getProcessId(windowId: number | undefined): Promise<number | undefined> {
+ 		const window = this.windowById(undefined, windowId);
+-		return window?.win?.webContents.getOSProcessId();
++		return (window?.workbenchContents ?? window?.win?.webContents)?.getOSProcessId();
+ 	}
+ 
+ 	async killProcess(windowId: number | undefined, pid: number, code: string): Promise<void> {
+@@ -1068,7 +1107,7 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 	async triggerPaste(windowId: number | undefined, options?: INativeHostOptions): Promise<void> {
+ 		this.logService.trace(`Triggering paste in window ${windowId} with options:`, options);
+ 		const window = this.windowById(options?.targetWindowId, windowId);
+-		return window?.win?.webContents.paste() ?? Promise.resolve();
++		return (window?.workbenchContents ?? window?.win?.webContents)?.paste() ?? Promise.resolve();
+ 	}
+ 
+ 	async readImage(): Promise<Uint8Array> {
+@@ -1208,7 +1247,7 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 
+ 	async resolveProxy(windowId: number | undefined, url: string): Promise<string | undefined> {
+ 		const window = this.codeWindowById(windowId);
+-		const session = window?.win?.webContents?.session;
++		const session = (window?.workbenchContents ?? window?.win?.webContents)?.session;
+ 
+ 		return session ? session.resolveProxy(url) : app.resolveProxy(url);
+ 	}
+@@ -1253,12 +1292,12 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 
+ 	async openDevTools(windowId: number | undefined, options?: Partial<OpenDevToolsOptions> & INativeHostOptions): Promise<void> {
+ 		const window = this.windowById(options?.targetWindowId, windowId);
+-		window?.win?.webContents.openDevTools(options?.mode ? { mode: options.mode, activate: options.activate } : undefined);
++		(window?.workbenchContents ?? window?.win?.webContents)?.openDevTools(options?.mode ? { mode: options.mode, activate: options.activate } : undefined);
+ 	}
+ 
+ 	async toggleDevTools(windowId: number | undefined, options?: INativeHostOptions): Promise<void> {
+ 		const window = this.windowById(options?.targetWindowId, windowId);
+-		window?.win?.webContents.toggleDevTools();
++		(window?.workbenchContents ?? window?.win?.webContents)?.toggleDevTools();
+ 	}
+ 
+ 	async openDevToolsWindow(windowId: number | undefined, url: string): Promise<void> {
+diff --git a/src/vs/platform/test/electron-main/workbenchTestServices.ts b/src/vs/platform/test/electron-main/workbenchTestServices.ts
+index 1a56d22f..9a23701b 100644
+--- a/src/vs/platform/test/electron-main/workbenchTestServices.ts
++++ b/src/vs/platform/test/electron-main/workbenchTestServices.ts
+@@ -35,6 +35,9 @@ export class TestLifecycleMainService implements ILifecycleMainService {
+ 
+ 	onWillLoadWindow = Event.None;
+ 	onBeforeCloseWindow = Event.None;
++	onWillAttemptCloseWindow = Event.None;
++	onDidVetoWindowClose = Event.None;
++	isWindowClosing(): boolean { return false; }
+ 
+ 	wasRestarted = false;
+ 	quitRequested = false;
+diff --git a/src/vs/platform/utilityProcess/electron-main/utilityProcess.ts b/src/vs/platform/utilityProcess/electron-main/utilityProcess.ts
+index c1dd46b4..9246cbae 100644
+--- a/src/vs/platform/utilityProcess/electron-main/utilityProcess.ts
++++ b/src/vs/platform/utilityProcess/electron-main/utilityProcess.ts
+@@ -3,13 +3,14 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { BrowserWindow, Details, MessageChannelMain, app, utilityProcess, UtilityProcess as ElectronUtilityProcess } from 'electron';
++import { Details, MessageChannelMain, app, utilityProcess, UtilityProcess as ElectronUtilityProcess } from 'electron';
+ import { Disposable } from '../../../base/common/lifecycle.js';
+ import { Emitter, Event } from '../../../base/common/event.js';
+ import { ILogService } from '../../log/common/log.js';
+ import { StringDecoder } from 'string_decoder';
+ import { timeout } from '../../../base/common/async.js';
+ import { FileAccess } from '../../../base/common/network.js';
++import { ICodeWindow } from '../../window/electron-main/window.js';
+ import { IWindowsMainService } from '../../windows/electron-main/windows.js';
+ import Severity from '../../../base/common/severity.js';
+ import { ITelemetryService } from '../../telemetry/common/telemetry.js';
+@@ -475,7 +476,8 @@ export class WindowUtilityProcess extends UtilityProcess {
+ 
+ 	override start(configuration: IWindowUtilityProcessConfiguration): boolean {
+ 		const responseWindow = this.windowsMainService.getWindowById(configuration.responseWindowId);
+-		if (!responseWindow?.win || responseWindow.win.isDestroyed() || responseWindow.win.webContents.isDestroyed()) {
++		const contents = responseWindow?.workbenchContents ?? responseWindow?.win?.webContents;
++		if (!responseWindow?.win || !contents || contents.isDestroyed()) {
+ 			this.log('Refusing to start utility process because requesting window cannot be found or is destroyed...', Severity.Error);
+ 
+ 			return true;
+@@ -488,16 +490,16 @@ export class WindowUtilityProcess extends UtilityProcess {
+ 		}
+ 
+ 		// Register to window events
+-		this.registerWindowListeners(responseWindow.win, configuration);
++		this.registerWindowListeners(responseWindow, configuration);
+ 
+ 		// Establish & exchange message ports
+ 		const windowPort = this.connect(configuration.payload);
+-		responseWindow.win.webContents.postMessage(configuration.responseChannel, configuration.responseNonce, [windowPort]);
++		contents.postMessage(configuration.responseChannel, configuration.responseNonce, [windowPort]);
+ 
+ 		return true;
+ 	}
+ 
+-	private registerWindowListeners(window: BrowserWindow, configuration: IWindowUtilityProcessConfiguration): void {
++	private registerWindowListeners(window: ICodeWindow, configuration: IWindowUtilityProcessConfiguration): void {
+ 
+ 		// If the lifecycle of the utility process is bound to the window,
+ 		// we terminate the process if the window closes or changes.
+@@ -509,8 +511,8 @@ export class WindowUtilityProcess extends UtilityProcess {
+ 			const terminate = graceTime && graceTime > 0
+ 				? () => this.waitForExit(graceTime)
+ 				: () => this.kill();
+-			this._register(Event.filter(this.lifecycleMainService.onWillLoadWindow, e => e.window.win === window)(terminate));
+-			this._register(Event.fromNodeEventEmitter(window, 'closed')(terminate));
++			this._register(Event.filter(this.lifecycleMainService.onWillLoadWindow, e => e.window === window)(terminate));
++			this._register(window.onDidClose(terminate));
+ 		}
+ 	}
+ }
+diff --git a/src/vs/platform/utilityProcess/electron-main/utilityProcessWorkerMainService.ts b/src/vs/platform/utilityProcess/electron-main/utilityProcessWorkerMainService.ts
+index b498a522..002739ed 100644
+--- a/src/vs/platform/utilityProcess/electron-main/utilityProcessWorkerMainService.ts
++++ b/src/vs/platform/utilityProcess/electron-main/utilityProcessWorkerMainService.ts
+@@ -124,7 +124,7 @@ class UtilityProcessWorker extends Disposable {
+ 
+ 	spawn(): boolean {
+ 		const window = this.windowsMainService.getWindowById(this.configuration.reply.windowId);
+-		const windowPid = window?.win?.webContents.getOSProcessId();
++		const windowPid = (window?.workbenchContents ?? window?.win?.webContents)?.getOSProcessId();
+ 
+ 		return this.utilityProcess.start({
+ 			type: this.configuration.process.type,
+diff --git a/src/vs/platform/window/electron-main/window.ts b/src/vs/platform/window/electron-main/window.ts
+index bdedfd5c..8d26be69 100644
+--- a/src/vs/platform/window/electron-main/window.ts
++++ b/src/vs/platform/window/electron-main/window.ts
+@@ -26,6 +26,7 @@ export interface IBaseWindow extends IDisposable {
+ 
+ 	readonly id: number;
+ 	readonly win: electron.BrowserWindow | null;
++	readonly workbenchContents?: electron.WebContents;
+ 
+ 	readonly lastFocusTime: number;
+ 	focus(options?: { mode: FocusMode }): void;
+@@ -47,6 +48,8 @@ export interface IBaseWindow extends IDisposable {
+ }
+ 
+ export interface ICodeWindow extends IBaseWindow {
++	readonly projectHost?: ICodeWindow;
++	readonly projectFolder?: URI;
+ 
+ 	readonly onWillLoad: Event<ILoadEvent>;
+ 	readonly onDidSignalReady: Event<void>;
+diff --git a/src/vs/platform/windows/electron-main/windowImpl.ts b/src/vs/platform/windows/electron-main/windowImpl.ts
+index 484851fc..6282eb60 100644
+--- a/src/vs/platform/windows/electron-main/windowImpl.ts
++++ b/src/vs/platform/windows/electron-main/windowImpl.ts
+@@ -54,6 +54,9 @@ export interface IWindowCreationOptions {
+ 	readonly extensionDevelopmentPath?: string[];
+ 	readonly isExtensionTestHost?: boolean;
+ 	readonly isSessionsWindow?: boolean;
++	readonly projectHost?: CodeWindow;
++	readonly projectId?: number;
++	readonly projectFolder?: URI;
+ }
+ 
+ interface ITouchBarSegment extends electron.SegmentedControlSegment {
+@@ -148,7 +151,7 @@ export abstract class BaseWindow extends Disposable implements IBaseWindow {
+ 
+ 	//#region Events
+ 
+-	private readonly _onDidClose = this._register(new Emitter<void>());
++	protected readonly _onDidClose = this._register(new Emitter<void>());
+ 	readonly onDidClose = this._onDidClose.event;
+ 
+ 	private readonly _onDidMaximize = this._register(new Emitter<void>());
+@@ -182,6 +185,8 @@ export abstract class BaseWindow extends Disposable implements IBaseWindow {
+ 
+ 	protected _win: electron.BrowserWindow | null = null;
+ 	get win() { return this._win; }
++	get workbenchContents(): electron.WebContents | undefined { return this.win?.webContents; }
++	protected get isActiveWorkbench(): boolean { return true; }
+ 	protected setWin(win: electron.BrowserWindow, options?: BrowserWindowConstructorOptions): void {
+ 		this._win = win;
+ 		// Electron requires the overlay to have been enabled when the window was created.
+@@ -216,7 +221,9 @@ export abstract class BaseWindow extends Disposable implements IBaseWindow {
+ 		this._register(Event.fromNodeEventEmitter(win, 'focus')(() => {
+ 			this.clearNotifyFocus();
+ 
+-			this._lastFocusTime = Date.now();
++			if (this.isActiveWorkbench) {
++				this._lastFocusTime = Date.now();
++			}
+ 		}));
+ 		this._register(Event.fromNodeEventEmitter(this._win, 'enter-full-screen')(() => this._onDidEnterFullScreen.fire()));
+ 		this._register(Event.fromNodeEventEmitter(this._win, 'leave-full-screen')(() => this._onDidLeaveFullScreen.fire()));
+@@ -252,7 +259,9 @@ export abstract class BaseWindow extends Disposable implements IBaseWindow {
+ 					if (cx > 35 /* Cursor is beyond app icon in title bar */) {
+ 						e.event.preventDefault();
+ 
+-						this._onDidTriggerSystemContextMenu.fire({ x: cx, y: cy });
++						if (this.isActiveWorkbench) {
++							this._onDidTriggerSystemContextMenu.fire({ x: cx, y: cy });
++						}
+ 					}
+ 				}
+ 			}));
+@@ -356,25 +365,20 @@ export abstract class BaseWindow extends Disposable implements IBaseWindow {
+ 	private representedFilename: string | undefined;
+ 
+ 	setRepresentedFilename(filename: string): void {
+-		if (isMacintosh) {
++		this.representedFilename = filename;
++		if (isMacintosh && this.isActiveWorkbench) {
+ 			this.win?.setRepresentedFilename(filename);
+-		} else {
+-			this.representedFilename = filename;
+ 		}
+ 	}
+ 
+ 	getRepresentedFilename(): string | undefined {
+-		if (isMacintosh) {
+-			return this.win?.getRepresentedFilename();
+-		}
+-
+ 		return this.representedFilename;
+ 	}
+ 
+ 	private documentEdited: boolean | undefined;
+ 
+ 	setDocumentEdited(edited: boolean): void {
+-		if (isMacintosh) {
++		if (isMacintosh && this.isActiveWorkbench) {
+ 			this.win?.setDocumentEdited(edited);
+ 		}
+ 
+@@ -382,10 +386,6 @@ export abstract class BaseWindow extends Disposable implements IBaseWindow {
+ 	}
+ 
+ 	isDocumentEdited(): boolean {
+-		if (isMacintosh) {
+-			return Boolean(this.win?.isDocumentEdited());
+-		}
+-
+ 		return !!this.documentEdited;
+ 	}
+ 
+@@ -477,7 +477,7 @@ export abstract class BaseWindow extends Disposable implements IBaseWindow {
+ 		// However, in scenarios where the window has multiple child views (e.g. browser WebContentsViews),
+ 		// the last focused view in the window may not be the workbench.
+ 		// So we explicitly focus the workbench web contents here to ensure it gets focus.
+-		win.webContents.focus();
++		this.workbenchContents?.focus();
+ 	}
+ 
+ 	//#region Window Control Overlays
+@@ -650,7 +650,7 @@ export abstract class BaseWindow extends Disposable implements IBaseWindow {
+ 		}
+ 
+ 		win?.setSimpleFullScreen(fullscreen);
+-		win?.webContents.focus(); // workaround issue where focus is not going into window
++		this.workbenchContents?.focus(); // workaround issue where focus is not going into window
+ 	}
+ 
+ 	//#endregion
+@@ -686,6 +686,92 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 	get id(): number { return this._id; }
+ 
+ 	protected override _win: electron.BrowserWindow;
++	readonly projectHost: CodeWindow | undefined;
++	readonly projectFolder: URI | undefined;
++	private readonly projectView: electron.WebContentsView | undefined;
++	private activeWorkbench: CodeWindow = this;
++	private workbenchTitle = '';
++	private projectTouchBar: electron.TouchBar | undefined;
++	private controls: Parameters<BaseWindow['updateWindowControls']>[0] = {};
++	private badge: IApplicationBadge | undefined;
++
++	get selectedWorkbench(): CodeWindow { return this.activeWorkbench; }
++	protected override get isActiveWorkbench(): boolean {
++		return (this.projectHost ?? this).activeWorkbench === this;
++	}
++	override get workbenchContents(): electron.WebContents {
++		return this.projectView?.webContents ?? this._win.webContents;
++	}
++
++	get supportsProjects(): boolean {
++		return !this.isExtensionDevelopmentHost && !this.config?.isSessionsWindow;
++	}
++
++	override focus(options?: { mode: FocusMode }): void {
++		if (options?.mode !== FocusMode.Notify && !this.isActiveWorkbench) {
++			this.selectWorkbench();
++		}
++		super.focus(options);
++	}
++
++	selectWorkbench(): void {
++		const host = this.projectHost ?? this;
++		if (host.activeWorkbench === this || !this.win || this.win.isDestroyed()) {
++			return;
++		}
++
++		const previous = host.activeWorkbench;
++		host.activeWorkbench = this;
++		// Electron paints the BrowserWindow's primary contents below its child views.
++		previous.projectView?.setVisible(false);
++		this.layoutProjectView();
++		this.projectView?.setVisible(true);
++		this._lastFocusTime = Date.now();
++		this._win.setTitle(this.workbenchTitle || this.productService.nameLong);
++		this.setDocumentEdited(this.isDocumentEdited());
++		this.setRepresentedFilename(this.getRepresentedFilename() ?? '');
++		this.updateWindowControls(this.controls);
++		this.setApplicationBadge(this.badge);
++		if (this.projectTouchBar) {
++			this._win.setTouchBar(this.projectTouchBar);
++		}
++		if (this._win.isFocused()) {
++			this.workbenchContents.focus();
++		}
++		this.windowsMainService.notifyProjectSelection(previous, this);
++	}
++
++	private layoutProjectView(): void {
++		if (this.projectView && this.win && !this.win.isDestroyed()) {
++			const [width, height] = this.win.getContentSize();
++			this.projectView.setBounds({ x: 0, y: 0, width, height });
++		}
++	}
++
++	override updateWindowControls(options: Parameters<BaseWindow['updateWindowControls']>[0]): void {
++		this.controls = { ...this.controls, ...options };
++		if (this.isActiveWorkbench) {
++			super.updateWindowControls(options);
++		}
++	}
++
++	override setApplicationBadge(badge: IApplicationBadge | undefined): void {
++		this.badge = badge;
++		if (this.isActiveWorkbench) {
++			super.setApplicationBadge(badge);
++		}
++	}
++
++	private disposeProjectView(): void {
++		if (this.projectView) {
++			if (this.win && !this.win.isDestroyed()) {
++				this.win.contentView.removeChildView(this.projectView);
++			}
++			if (!this.projectView.webContents.isDestroyed()) {
++				this.projectView.webContents.close({ waitForBeforeUnload: false });
++			}
++		}
++	}
+ 
+ 	get backupPath(): string | undefined { return this._config?.backupPath; }
+ 
+@@ -800,18 +886,32 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 			}
+ 			this._iconPath = iconPath ? URI.file(iconPath) : undefined;
+ 
+-			// Create the browser window
+-			mark('code/willCreateCodeBrowserWindow');
+-			this._win = new electron.BrowserWindow(options);
+-			mark('code/didCreateCodeBrowserWindow');
+-
+-			this._id = this._win.id;
+-			this.setWin(this._win, options);
+-
+-			// Apply some state after window creation
+-			this.applyState(this.windowState, hasMultipleDisplays);
+-
+-			this._lastFocusTime = Date.now(); // since we show directly, we need to set the last focus time too
++			this.projectHost = config.projectHost;
++			this.projectFolder = config.projectFolder;
++			if (config.projectHost) {
++				const hostWindow = this._win = config.projectHost._win;
++				this._id = config.projectId!;
++				this.projectView = new electron.WebContentsView({ webPreferences: options.webPreferences });
++				const view = this.projectView;
++				view.setBackgroundColor(options.backgroundColor ?? '#000000');
++				view.setVisible(false);
++				hostWindow.contentView.addChildView(view);
++				this.setWin(hostWindow, options);
++				this.layoutProjectView();
++				this._register(Event.fromNodeEventEmitter(hostWindow, 'focus')(() => {
++					if (this.isActiveWorkbench && !this.workbenchContents.isFocused()) {
++						this.workbenchContents.focus();
++					}
++				}));
++			} else {
++				mark('code/willCreateCodeBrowserWindow');
++				this._win = new electron.BrowserWindow(options);
++				mark('code/didCreateCodeBrowserWindow');
++				this._id = this._win.id;
++				this.setWin(this._win, options);
++				this._register(Event.fromNodeEventEmitter(this._win, 'resize')(() => this.activeWorkbench.layoutProjectView()));
++				this.applyState(this.windowState, hasMultipleDisplays);
++			}
+ 		}
+ 		//#endregion
+ 
+@@ -897,21 +997,35 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 
+ 	private registerListeners(): void {
+ 
++		this._register(Event.fromNodeEventEmitter<string>(this.workbenchContents, 'page-title-updated', (_event, title) => title)(title => {
++			this.workbenchTitle = title;
++			if (this.projectView && this.isActiveWorkbench) {
++				this.win?.setTitle(title);
++			}
++		}));
++		if (!this.projectHost) {
++			this._register(Event.fromNodeEventEmitter<electron.Event>(this._win, 'page-title-updated')(event => {
++				if (!this.isActiveWorkbench) {
++					event.preventDefault();
++				}
++			}));
++		}
++
+ 		// Window error conditions to handle
+-		this._register(Event.fromNodeEventEmitter(this._win, 'unresponsive')(() => this.onWindowError(WindowError.UNRESPONSIVE)));
+-		this._register(Event.fromNodeEventEmitter(this._win, 'responsive')(() => this.onWindowError(WindowError.RESPONSIVE)));
+-		this._register(Event.fromNodeEventEmitter(this._win.webContents, 'render-process-gone', (event, details) => details)(details => this.onWindowError(WindowError.PROCESS_GONE, { ...details })));
+-		this._register(Event.fromNodeEventEmitter(this._win.webContents, 'did-fail-load', (event, exitCode, reason) => ({ exitCode, reason }))(({ exitCode, reason }) => this.onWindowError(WindowError.LOAD, { reason, exitCode })));
++		this._register(Event.fromNodeEventEmitter(this.projectView?.webContents ?? this._win, 'unresponsive')(() => this.onWindowError(WindowError.UNRESPONSIVE)));
++		this._register(Event.fromNodeEventEmitter(this.projectView?.webContents ?? this._win, 'responsive')(() => this.onWindowError(WindowError.RESPONSIVE)));
++		this._register(Event.fromNodeEventEmitter(this.workbenchContents, 'render-process-gone', (event, details) => details)(details => this.onWindowError(WindowError.PROCESS_GONE, { ...details })));
++		this._register(Event.fromNodeEventEmitter(this.workbenchContents, 'did-fail-load', (event, exitCode, reason) => ({ exitCode, reason }))(({ exitCode, reason }) => this.onWindowError(WindowError.LOAD, { reason, exitCode })));
+ 
+ 		// Prevent windows/iframes from blocking the unload
+ 		// through DOM events. We have our own logic for
+ 		// unloading a window that should not be confused
+ 		// with the DOM way.
+ 		// (https://github.com/microsoft/vscode/issues/122736)
+-		this._register(Event.fromNodeEventEmitter<electron.Event>(this._win.webContents, 'will-prevent-unload')(event => event.preventDefault()));
++		this._register(Event.fromNodeEventEmitter<electron.Event>(this.workbenchContents, 'will-prevent-unload')(event => event.preventDefault()));
+ 
+ 		// Remember that we loaded
+-		this._register(Event.fromNodeEventEmitter(this._win.webContents, 'did-finish-load')(() => {
++		this._register(Event.fromNodeEventEmitter(this.workbenchContents, 'did-finish-load')(() => {
+ 
+ 			// Associate properties from the load request if provided
+ 			if (this.pendingLoadConfig) {
+@@ -955,7 +1069,7 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 			const serviceUrl = URI.parse(this.productService.extensionsGallery.serviceUrl);
+ 			urls.push(`${serviceUrl.scheme}://${serviceUrl.authority}/*`);
+ 		}
+-		this._win.webContents.session.webRequest.onBeforeSendHeaders({ urls }, async (details, cb) => {
++		this.workbenchContents.session.webRequest.onBeforeSendHeaders({ urls }, async (details, cb) => {
+ 			const headers = await this.getMarketplaceHeaders();
+ 
+ 			cb({ cancel: false, requestHeaders: Object.assign(details.requestHeaders, headers) });
+@@ -1051,7 +1165,7 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 
+ 				// Unresponsive
+ 				if (type === WindowError.UNRESPONSIVE) {
+-					if (this.isExtensionDevelopmentHost || this.isExtensionTestHost || this._win?.webContents?.isDevToolsOpened()) {
++					if (this.isExtensionDevelopmentHost || this.isExtensionTestHost || (this.win ? this.workbenchContents : undefined)?.isDevToolsOpened()) {
+ 						// TODO@electron Workaround for https://github.com/microsoft/vscode/issues/56994
+ 						// In certain cases the window can report unresponsiveness because a breakpoint was hit
+ 						// and the process is stopped executing. The most typical cases are:
+@@ -1140,6 +1254,20 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 			}
+ 		}
+ 
++		if (this.projectView) {
++			if (reopen) {
++				await this.reload();
++			} else {
++				if (this.isActiveWorkbench) {
++					this.projectHost?.focus();
++				}
++				this._onDidDestroy.fire();
++				this._onDidClose.fire();
++				this.dispose();
++			}
++			return;
++		}
++
+ 		// 'close' event will not be fired on destroy(), so signal crash via explicit event
+ 		this._onDidDestroy.fire();
+ 
+@@ -1239,7 +1367,7 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 				const proxyRules = newHttpProxy || '';
+ 				const proxyBypassRules = newNoProxy ? `${newNoProxy},<local>` : '<local>';
+ 				this.logService.trace(`Setting proxy to '${proxyRules}', bypassing '${proxyBypassRules}'`);
+-				this._win.webContents.session.setProxy({ proxyRules, proxyBypassRules, pacScript: '' });
++				this.workbenchContents.session.setProxy({ proxyRules, proxyBypassRules, pacScript: '' });
+ 				electron.app.setProxy({ proxyRules, proxyBypassRules, pacScript: '' });
+ 			}
+ 		}
+@@ -1283,7 +1411,10 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 				this.setRepresentedFilename('');
+ 			}
+ 
+-			this._win.setTitle(this.productService.nameLong);
++			this.workbenchTitle = this.productService.nameLong;
++			if (this.isActiveWorkbench) {
++				this._win.setTitle(this.workbenchTitle);
++			}
+ 		}
+ 
+ 		// Update configuration values based on our window context
+@@ -1316,7 +1447,7 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 		} else {
+ 			windowUrl = FileAccess.asBrowserUri(`vs/code/electron-browser/workbench/workbench${this.environmentMainService.isBuilt ? '' : '-dev'}.html`).toString(true);
+ 		}
+-		this._win.loadURL(windowUrl);
++		this.workbenchContents.loadURL(windowUrl).catch(error => this.logService.trace('Failed to load workbench', error));
+ 
+ 		// Remember that we did load
+ 		const wasLoaded = this.wasLoaded;
+@@ -1324,12 +1455,12 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 
+ 		// Make window visible if it did not open in N seconds because this indicates an error
+ 		// Only do this when running out of sources and not when running tests
+-		if (!this.environmentMainService.isBuilt && !this.environmentMainService.extensionTestsLocationURI) {
++		if (!this.projectHost && !this.environmentMainService.isBuilt && !this.environmentMainService.extensionTestsLocationURI) {
+ 			this._register(new RunOnceScheduler(() => {
+ 				if (this._win && !this._win.isVisible() && !this._win.isMinimized()) {
+ 					this._win.show();
+ 					this.focus({ mode: FocusMode.Force });
+-					this._win.webContents.openDevTools();
++					this.workbenchContents.openDevTools();
+ 				}
+ 			}, 10000)).schedule();
+ 		}
+@@ -1671,13 +1802,13 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 
+ 	send(channel: string, ...args: unknown[]): void {
+ 		if (this._win) {
+-			if (this._win.isDestroyed() || this._win.webContents.isDestroyed()) {
++			if (this._win.isDestroyed() || this.workbenchContents.isDestroyed()) {
+ 				this.logService.warn(`Sending IPC message to channel '${channel}' for window that is destroyed`);
+ 				return;
+ 			}
+ 
+ 			try {
+-				this._win.webContents.send(channel, ...args);
++				this.workbenchContents.send(channel, ...args);
+ 			} catch (error) {
+ 				this.logService.warn(`Error sending IPC message to channel '${channel}' of window ${this._id}: ${toErrorMessage(error)}`);
+ 			}
+@@ -1710,7 +1841,10 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 			this.touchBarGroups.push(groupTouchBar);
+ 		}
+ 
+-		this._win.setTouchBar(new electron.TouchBar({ items: this.touchBarGroups }));
++		this.projectTouchBar = new electron.TouchBar({ items: this.touchBarGroups });
++		if (this.isActiveWorkbench) {
++			this._win.setTouchBar(this.projectTouchBar);
++		}
+ 	}
+ 
+ 	private createTouchBarGroup(items: ISerializableCommandAction[] = []): electron.TouchBarSegmentedControl {
+@@ -1760,7 +1894,7 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 
+ 	private async startCollectingJScallStacks(): Promise<void> {
+ 		if (!this.jsCallStackCollector.isTriggered()) {
+-			const stack = await this._win?.webContents.mainFrame.collectJavaScriptCallStack();
++			const stack = await (this.win ? this.workbenchContents : undefined)?.mainFrame.collectJavaScriptCallStack();
+ 
+ 			// Increment the count for this stack trace
+ 			if (stack) {
+@@ -1788,7 +1922,7 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 				// If the stack appears more than 20 percent of the time, log it
+ 				// to the error telemetry as UnresponsiveSampleError.
+ 				if (Math.round((count * 100) / this.jsCallStackEffectiveSampleCount) > 20) {
+-					const fakeError = new UnresponsiveError(stack, this.id, this._win?.webContents.getOSProcessId());
++					const fakeError = new UnresponsiveError(stack, this.id, (this.win ? this.workbenchContents.getOSProcessId() : undefined));
+ 					errorHandler.onUnexpectedError(fakeError);
+ 				}
+ 				logMessage += `<${count}> ${stack}\n`;
+@@ -1803,10 +1937,11 @@ export class CodeWindow extends BaseWindow implements ICodeWindow {
+ 	}
+ 
+ 	matches(webContents: electron.WebContents): boolean {
+-		return this._win?.webContents.id === webContents.id;
++		return !!this.win && this.workbenchContents.id === webContents.id;
+ 	}
+ 
+ 	override dispose(): void {
++		this.disposeProjectView();
+ 		super.dispose();
+ 
+ 		// Deregister the loggers for this window
+diff --git a/src/vs/platform/windows/electron-main/windows.ts b/src/vs/platform/windows/electron-main/windows.ts
+index fed0318c..2720b7e3 100644
+--- a/src/vs/platform/windows/electron-main/windows.ts
++++ b/src/vs/platform/windows/electron-main/windows.ts
+@@ -15,6 +15,7 @@ import { NativeParsedArgs } from '../../environment/common/argv.js';
+ import { IEnvironmentMainService } from '../../environment/electron-main/environmentMainService.js';
+ import { ServicesAccessor, createDecorator } from '../../instantiation/common/instantiation.js';
+ import { ILogService } from '../../log/common/log.js';
++import { IProjectSelection, IProjectWindows } from '../../native/common/native.js';
+ import { IProductService } from '../../product/common/productService.js';
+ import { IThemeMainService } from '../../theme/electron-main/themeMainService.js';
+ import { AgentsWindowOpenSource, IAgentsWindowDraft, IOpenEmptyWindowOptions, IWindowOpenable, IWindowSettings, TitlebarStyle, WindowMinimumSize, hasNativeTitlebar, useNativeFullScreen, useWindowControlsOverlay, zoomLevelToZoomFactor } from '../../window/common/window.js';
+@@ -35,6 +36,16 @@ export interface IWindowsMainService {
+ 	readonly onDidChangeFullScreen: Event<{ window: ICodeWindow; fullscreen: boolean }>;
+ 	readonly onDidTriggerSystemContextMenu: Event<{ readonly window: ICodeWindow; readonly x: number; readonly y: number }>;
+ 	readonly onDidDestroyWindow: Event<ICodeWindow>;
++	readonly onDidChangeProjectWindows: Event<number>;
++	readonly onDidChangeProjectSelection: Event<IProjectSelection>;
++	readonly onDidSelectProject: Event<{ previous: ICodeWindow; current: ICodeWindow }>;
++
++	getProjectWindows(windowId: number): IProjectWindows | undefined;
++	notifyProjectIdle(windowId: number): void;
++	selectProjectWindow(windowId: number, folder: string | undefined): Promise<void>;
++	notifyProjectSelection(previous: ICodeWindow, current: ICodeWindow): void;
++	getActiveWorkbench(window: electron.BrowserWindow): ICodeWindow | undefined;
++	getProjectWorkbenches(host: ICodeWindow): ICodeWindow[];
+ 
+ 	open(openConfig: IOpenConfiguration): Promise<ICodeWindow[]>;
+ 	openEmptyWindow(openConfig: IOpenEmptyConfiguration, options?: IOpenEmptyWindowOptions): Promise<ICodeWindow[]>;
+diff --git a/src/vs/platform/windows/electron-main/windowsMainService.ts b/src/vs/platform/windows/electron-main/windowsMainService.ts
+index 52a7cb59..096bde69 100644
+--- a/src/vs/platform/windows/electron-main/windowsMainService.ts
++++ b/src/vs/platform/windows/electron-main/windowsMainService.ts
+@@ -7,6 +7,9 @@ import * as fs from 'fs';
+ import { app, BrowserWindow, WebContents, shell } from 'electron';
+ import { addUNCHostToAllowlist } from '../../../base/node/unc.js';
+ import { hostname, release, arch } from 'os';
++import { raceTimeout, SequencerByKey } from '../../../base/common/async.js';
++import { CancellationError, isCancellationError } from '../../../base/common/errors.js';
++import { IProjectSelection, IProjectWindows } from '../../native/common/native.js';
+ import { coalesce, distinct } from '../../../base/common/arrays.js';
+ import { CancellationToken } from '../../../base/common/cancellation.js';
+ import { CharCode } from '../../../base/common/charCode.js';
+@@ -20,7 +23,6 @@ import { getMarks, mark } from '../../../base/common/performance.js';
+ import { IProcessEnvironment, isMacintosh, isWindows, OS } from '../../../base/common/platform.js';
+ import { cwd } from '../../../base/common/process.js';
+ import { extUriBiasedIgnorePathCase, isEqual, isEqualAuthority, normalizePath, originalFSPath, removeTrailingPathSeparator } from '../../../base/common/resources.js';
+-import { assertReturnsDefined } from '../../../base/common/types.js';
+ import { URI } from '../../../base/common/uri.js';
+ import { getNLSLanguage, getNLSMessages, localize } from '../../../nls.js';
+ import { IBackupMainService } from '../../backup/electron-main/backup.js';
+@@ -47,7 +49,7 @@ import { hasWorkspaceFileExtension, IAnyWorkspaceIdentifier, ISingleFolderWorksp
+ import { createEmptyWorkspaceIdentifier, getSingleFolderWorkspaceIdentifier, getWorkspaceIdentifier } from '../../workspaces/node/workspaces.js';
+ import { IWorkspacesHistoryMainService } from '../../workspaces/electron-main/workspacesHistoryMainService.js';
+ import { IWorkspacesManagementMainService } from '../../workspaces/electron-main/workspacesManagementMainService.js';
+-import { ICodeWindow, UnloadReason } from '../../window/electron-main/window.js';
++import { ICodeWindow, LoadReason, UnloadReason } from '../../window/electron-main/window.js';
+ import { IThemeMainService } from '../../theme/electron-main/themeMainService.js';
+ import { IEditorOptions, ITextEditorOptions } from '../../editor/common/editor.js';
+ import { IUserDataProfile } from '../../userDataProfile/common/userDataProfile.js';
+@@ -66,6 +68,7 @@ import { resolveAgentsWindowFolder, sendAgentsWindowOpenIntent } from './agentsW
+ type RestoreWindowsSetting = 'preserve' | 'all' | 'folders' | 'one' | 'none';
+ 
+ interface IOpenBrowserWindowOptions {
++	readonly canOpenProject?: () => boolean;
+ 	readonly userEnv?: IProcessEnvironment;
+ 	readonly cli?: NativeParsedArgs;
+ 
+@@ -80,6 +83,7 @@ interface IOpenBrowserWindowOptions {
+ 	readonly forceNewWindow?: boolean;
+ 	readonly forceNewTabbedWindow?: boolean;
+ 	readonly windowToUse?: ICodeWindow;
++	readonly projectHost?: CodeWindow;
+ 
+ 	readonly emptyWindowBackupInfo?: IEmptyWindowBackupInfo;
+ 	readonly forceProfile?: string;
+@@ -211,6 +215,18 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 	readonly onDidTriggerSystemContextMenu = this._onDidTriggerSystemContextMenu.event;
+ 
+ 	private readonly windows = new Map<number, ICodeWindow>();
++	private nextProjectId = 1_000_000_000;
++	private readonly projectOpens = new SequencerByKey<string>();
++	private readonly projectSelections = new WeakMap<ICodeWindow, object>();
++	private readonly idleProjectHosts = new WeakSet<CodeWindow>();
++	private readonly projectLabelsToRefresh = new WeakSet<ICodeWindow>();
++	private readonly projectPreloads = new WeakMap<CodeWindow, object>();
++	private readonly _onDidChangeProjectWindows = this._register(new Emitter<number>());
++	readonly onDidChangeProjectWindows = this._onDidChangeProjectWindows.event;
++	private readonly _onDidChangeProjectSelection = this._register(new Emitter<IProjectSelection>());
++	readonly onDidChangeProjectSelection = this._onDidChangeProjectSelection.event;
++	private readonly _onDidSelectProject = this._register(new Emitter<{ previous: ICodeWindow; current: ICodeWindow }>());
++	readonly onDidSelectProject = this._onDidSelectProject.event;
+ 
+ 	private readonly windowsStateHandler: WindowsStateHandler;
+ 
+@@ -221,7 +237,7 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 		private readonly initialUserEnv: IProcessEnvironment,
+ 		@ILogService private readonly logService: ILogService,
+ 		@ILoggerMainService private readonly loggerService: ILoggerMainService,
+-		@IStateService stateService: IStateService,
++		@IStateService private readonly stateService: IStateService,
+ 		@IPolicyService private readonly policyService: IPolicyService,
+ 		@IEnvironmentMainService private readonly environmentMainService: IEnvironmentMainService,
+ 		@IUserDataProfilesMainService private readonly userDataProfilesMainService: IUserDataProfilesMainService,
+@@ -246,6 +262,34 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 	}
+ 
+ 	private registerListeners(): void {
++		this._register(this.lifecycleMainService.onWillAttemptCloseWindow(window => {
++			if (window instanceof CodeWindow) {
++				this.projectPreloads.delete(window);
++				this.projectSelections.delete(window);
++			}
++		}));
++		this._register(this.lifecycleMainService.onWillLoadWindow(({ window, reason }) => {
++			if (window instanceof CodeWindow && !window.projectHost) {
++				this.idleProjectHosts.delete(window);
++				this.projectPreloads.delete(window);
++				this.projectSelections.delete(window);
++			} else if (window.projectHost && reason === LoadReason.LOAD) {
++				this.projectLabelsToRefresh.add(window);
++			}
++		}));
++		this._register(this.onDidSignalReadyWindow(window => {
++			if (window.projectHost && this.projectLabelsToRefresh.delete(window)) {
++				this.notifyProjectWindowsChanged(window.projectHost);
++			} else if (window instanceof CodeWindow && !window.projectHost && window.supportsProjects) {
++				this.retainProjectFolders(window);
++			}
++		}));
++		this._register(this.lifecycleMainService.onDidVetoWindowClose(window => {
++			if (window instanceof CodeWindow && this.idleProjectHosts.has(window)) {
++				this.projectPreloads.delete(window);
++				this.notifyProjectIdle(window.id);
++			}
++		}));
+ 
+ 		// Signal a window is ready after having entered a workspace
+ 		this._register(this.workspacesManagementMainService.onDidEnterWorkspace(event => this._onDidSignalReadyWindow.fire(event.window)));
+@@ -1509,10 +1553,247 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 		return this.open(openArgs);
+ 	}
+ 
++	private getProjectHost(windowId: number): CodeWindow | undefined {
++		const window = this.getWindowById(windowId);
++		const host = window?.projectHost ?? window;
++		return host instanceof CodeWindow && host.win && !host.win.isDestroyed() && host.supportsProjects ? host : undefined;
++	}
++
++	private getProjectStateKey(host: CodeWindow): string {
++		return `projects:${host.backupPath}`;
++	}
++
++	private getProjectFolders(host: CodeWindow): readonly string[] {
++		return host.backupPath ? this.stateService.getItem<string[]>(this.getProjectStateKey(host), []) : [];
++	}
++
++	private retainProjectFolders(host: CodeWindow): void {
++		const workbenches = this.getProjectWorkbenches(host);
++		if (!host.backupPath || workbenches.length === 0) {
++			return;
++		}
++		const savedFolders = this.getProjectFolders(host);
++		const folders = [...savedFolders];
++		for (const { projectFolder } of workbenches) {
++			if (projectFolder && !folders.some(folder => extUriBiasedIgnorePathCase.isEqual(URI.file(folder), projectFolder))) {
++				folders.push(projectFolder.fsPath);
++			}
++		}
++		if (folders.length !== savedFolders.length) {
++			this.stateService.setItem(this.getProjectStateKey(host), folders);
++		}
++		this.notifyProjectWindowsChanged(host);
++	}
++
++	getProjectWorkbenches(host: ICodeWindow): ICodeWindow[] {
++		return this.getWindows().filter(window => window.projectHost === host);
++	}
++
++	getProjectWindows(windowId: number): IProjectWindows | undefined {
++		const host = this.getProjectHost(windowId);
++		if (!host) {
++			return undefined;
++		}
++
++		const workspace = host.openedWorkspace;
++		const hostUri = isSingleFolderWorkspaceIdentifier(workspace) ? workspace.uri : workspace?.configPath;
++		const label = hostUri ? basename(hostUri.path) || hostUri.path : localize('emptyProjectWindow', "Empty Window");
++		const active = host.selectedWorkbench;
++		const workbenches = this.getProjectWorkbenches(host);
++		return { hostId: host.id, projects: [
++			{ label, selected: active === host },
++			...this.getProjectFolders(host).map(folder => {
++				const workbench = workbenches.find(window => extUriBiasedIgnorePathCase.isEqual(window.projectFolder, URI.file(folder)));
++				const workspace = workbench?.openedWorkspace;
++				const resource = isSingleFolderWorkspaceIdentifier(workspace) ? workspace.uri : workspace?.configPath;
++				return { folder, label: resource ? basename(resource.path) || resource.path : basename(folder) || folder, selected: workbench === active };
++			})
++		] };
++	}
++
++	async selectProjectWindow(windowId: number, folder: string | undefined): Promise<void> {
++		const host = this.getProjectHost(windowId);
++		if (!host || !this.canLoadProject(host)) {
++			return;
++		}
++		if (folder === undefined) {
++			this.projectSelections.delete(host);
++			host.selectWorkbench();
++			return;
++		}
++
++		await this.selectProject(host, URI.file(folder), false);
++	}
++
++	private async selectProject(host: CodeWindow, uri: URI, restoring: boolean): Promise<void> {
++		const selection = {};
++		this.projectSelections.set(host, selection);
++		try {
++			const project = this.findProjectWorkbench(host, uri) ?? await this.loadProjectWorkbench(host, uri);
++			if (!project || this.projectSelections.get(host) !== selection) {
++				return;
++			}
++
++			const ready = project.isReady || await this.waitForProjectReady(project);
++			if (this.projectSelections.get(host) === selection && this.canLoadProject(host) && (!restoring || this.getLastActiveWindow() === host)) {
++				if (!ready) {
++					throw new Error(localize('projectWorkbenchUnavailable', "The project workbench could not finish opening."));
++				}
++				if (project instanceof CodeWindow) {
++					project.selectWorkbench();
++				}
++			}
++		} catch (error) {
++			if (!isCancellationError(error) && this.projectSelections.get(host) === selection) {
++				throw error;
++			}
++		} finally {
++			if (this.projectSelections.get(host) === selection) {
++				this.projectSelections.delete(host);
++			}
++		}
++	}
++
++	private isWindowOnProjectFolder(window: ICodeWindow, folder: URI): boolean {
++		return isSingleFolderWorkspaceIdentifier(window.openedWorkspace)
++			&& extUriBiasedIgnorePathCase.isEqual(window.openedWorkspace.uri, folder) && !window.remoteAuthority;
++	}
++
++	private findProjectWorkbench(host: CodeWindow, folder: URI): ICodeWindow | undefined {
++		return [host, ...this.getProjectWorkbenches(host)].find(window =>
++			this.isWindowOnProjectFolder(window, folder) || extUriBiasedIgnorePathCase.isEqual(window.projectFolder, folder));
++	}
++
++	private canLoadProject(host: CodeWindow): boolean {
++		return this.getProjectHost(host.id) === host && host.isReady && !this.lifecycleMainService.isWindowClosing(host);
++	}
++
++	private loadProjectWorkbench(host: CodeWindow, uri: URI, canContinue = () => true): Promise<ICodeWindow | undefined> {
++		const canOpenProject = () => this.canLoadProject(host) && canContinue();
++		return this.projectOpens.queue(extUriBiasedIgnorePathCase.getComparisonKey(uri), async () => {
++			const live = this.findProjectWorkbench(host, uri);
++			if (live || !canOpenProject()) {
++				return live;
++			}
++
++			const resolved = await this.resolveOpenable({ folderUri: uri });
++			if (!isSingleFolderWorkspacePathToOpen(resolved)) {
++				throw new Error(localize('projectFolderUnavailable', "The project folder is unavailable."));
++			}
++			if (this.getWindows().some(window => this.isWindowOnProjectFolder(window, uri) || extUriBiasedIgnorePathCase.isEqual(window.projectFolder, uri))) {
++				throw new Error(localize('projectFolderOpenElsewhere', "This folder is already open in another window."));
++			}
++			if (!canOpenProject()) {
++				return;
++			}
++
++			const project = await this.openInBrowserWindow({
++				workspace: resolved.workspace,
++				userEnv: host.config?.userEnv,
++				forceNewWindow: true,
++				projectHost: host,
++				canOpenProject
++			});
++			if (!host.win || host.win.isDestroyed() || !project.win) {
++				return;
++			}
++
++			const folders = this.getProjectFolders(host);
++			if (host.backupPath && !folders.some(saved => extUriBiasedIgnorePathCase.isEqual(URI.file(saved), uri))) {
++				this.stateService.setItem(this.getProjectStateKey(host), [...folders, resolved.workspace.uri.fsPath]);
++				this.notifyProjectWindowsChanged(host);
++			}
++			return project;
++		});
++	}
++
++	private async waitForProjectReady(project: ICodeWindow): Promise<boolean> {
++		if (project.isReady) {
++			return true;
++		}
++		if (!project.win || project.win.isDestroyed()) {
++			return false;
++		}
++		const disposables = new DisposableStore();
++		try {
++			const ready = Event.map(project.onDidSignalReady, () => true);
++			const closed = Event.map(Event.any(project.onDidClose, project.onDidDestroy), () => false);
++			return await raceTimeout(Event.toPromise(Event.any(ready, closed), disposables), 60_000) === true;
++		} finally {
++			disposables.dispose();
++		}
++	}
++
++	notifyProjectIdle(windowId: number): void {
++		const host = this.getProjectHost(windowId);
++		if (!host || host.id !== windowId) {
++			return;
++		}
++		this.idleProjectHosts.add(host);
++		if (!this.canLoadProject(host) || this.projectPreloads.has(host) || !this.configurationService.getValue<boolean>('window.preloadProjects')) {
++			return;
++		}
++		const preload = {};
++		this.projectPreloads.set(host, preload);
++		void this.preloadProjectWorkbenches(host, preload);
++	}
++
++	private async preloadProjectWorkbenches(host: CodeWindow, preload: object): Promise<void> {
++		const canContinue = () => this.projectPreloads.get(host) === preload && this.configurationService.getValue<boolean>('window.preloadProjects');
++		try {
++			for (const folder of this.getProjectFolders(host)) {
++				if (!this.canLoadProject(host) || !canContinue()) {
++					break;
++				}
++				try {
++					const project = await this.loadProjectWorkbench(host, URI.file(folder), canContinue);
++					if (project && !await this.waitForProjectReady(project)) {
++						break;
++					}
++				} catch (error) {
++					if (!isCancellationError(error)) {
++						this.logService.trace('Could not preload project workbench', error);
++					}
++				}
++			}
++		} finally {
++			if (this.projectPreloads.get(host) === preload) {
++				this.projectPreloads.delete(host);
++			}
++		}
++	}
++
++	notifyProjectSelection(previous: ICodeWindow, current: ICodeWindow): void {
++		this.projectSelections.delete(current.projectHost ?? current);
++		const host = current.projectHost;
++		if (host instanceof CodeWindow && host.backupPath && current.projectFolder) {
++			this.stateService.setItem(`${this.getProjectStateKey(host)}:active`, current.projectFolder.fsPath);
++		} else if (current instanceof CodeWindow && current.backupPath) {
++			this.stateService.removeItem(`${this.getProjectStateKey(current)}:active`);
++		}
++		this._onDidSelectProject.fire({ previous, current });
++		const projectHost = current.projectHost ?? current;
++		const folder = projectHost instanceof CodeWindow && current.projectFolder
++			? this.getProjectFolders(projectHost).find(folder => extUriBiasedIgnorePathCase.isEqual(URI.file(folder), current.projectFolder))
++			: undefined;
++		this._onDidChangeProjectSelection.fire({ hostId: projectHost.id, folder });
++	}
++
++	private notifyProjectWindowsChanged(host: ICodeWindow): void {
++		for (const window of [host, ...this.getProjectWorkbenches(host)]) {
++			this._onDidChangeProjectWindows.fire(window.id);
++		}
++	}
++
++	getActiveWorkbench(window: BrowserWindow): ICodeWindow | undefined {
++		const host = this.getWindowById(window.id);
++		return host instanceof CodeWindow ? host.selectedWorkbench : host;
++	}
++
+ 	private async openInBrowserWindow(options: IOpenBrowserWindowOptions): Promise<ICodeWindow> {
+ 		const windowConfig = this.configurationService.getValue<IWindowSettings | undefined>('window');
+ 
+-		const lastActiveWindow = this.getLastActiveWindow();
++		const lastActiveWindow = options.projectHost?.selectedWorkbench ?? this.getLastActiveWindow();
+ 		const newWindowProfile = windowConfig?.newWindowProfile
+ 			? this.userDataProfilesMainService.profiles.find(profile => profile.name === windowConfig.newWindowProfile) : undefined;
+ 		const defaultProfile = newWindowProfile ?? (lastActiveWindow?.profile?.isAgentsWindowProfile ? undefined : lastActiveWindow?.profile) ?? this.userDataProfilesMainService.defaultProfile;
+@@ -1599,6 +1880,10 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 			isSessionsWindow: isWorkspaceIdentifier(options.workspace) && isEqual(options.workspace.configPath, this.environmentMainService.agentSessionsWorkspace),
+ 		};
+ 
++		if (options.canOpenProject && !options.canOpenProject()) {
++			throw new CancellationError();
++		}
++
+ 		// New window
+ 		if (!window) {
+ 			const state = this.windowsStateHandler.getNewWindowState(configuration);
+@@ -1609,7 +1894,10 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 				state,
+ 				extensionDevelopmentPath: configuration.extensionDevelopmentPath,
+ 				isExtensionTestHost: !!configuration.extensionTestsPath,
+-				isSessionsWindow: configuration.isSessionsWindow
++				isSessionsWindow: configuration.isSessionsWindow,
++				projectHost: options.projectHost,
++				projectFolder: options.projectHost && isSingleFolderWorkspaceIdentifier(configuration.workspace) ? configuration.workspace.uri : undefined,
++				projectId: options.projectHost ? this.nextProjectId++ : undefined
+ 			});
+ 			mark('code/didCreateCodeWindow');
+ 
+@@ -1626,7 +1914,9 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 			this._onDidOpenWindow.fire(createdWindow);
+ 
+ 			// Indicate number change via event
+-			this._onDidChangeWindowsCount.fire({ oldCount: this.getWindowCount() - 1, newCount: this.getWindowCount() });
++			if (!createdWindow.projectHost) {
++				this._onDidChangeWindowsCount.fire({ oldCount: this.getWindowCount() - 1, newCount: this.getWindowCount() });
++			}
+ 
+ 			// Window Events
+ 			const disposables = new DisposableStore();
+@@ -1639,12 +1929,12 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 			disposables.add(createdWindow.onDidLeaveFullScreen(() => this._onDidChangeFullScreen.fire({ window: createdWindow, fullscreen: false })));
+ 			disposables.add(createdWindow.onDidTriggerSystemContextMenu(({ x, y }) => this._onDidTriggerSystemContextMenu.fire({ window: createdWindow, x, y })));
+ 
+-			const webContents = assertReturnsDefined(createdWindow.win?.webContents);
++			const webContents = createdWindow.workbenchContents;
+ 			webContents.removeAllListeners('devtools-reload-page'); // remove built in listener so we can handle this on our own
+ 			disposables.add(Event.fromNodeEventEmitter(webContents, 'devtools-reload-page')(() => this.lifecycleMainService.reload(createdWindow)));
+ 
+ 			// Lifecycle
+-			this.lifecycleMainService.registerWindow(createdWindow);
++			this.lifecycleMainService.registerWindow(createdWindow, () => this.getProjectWorkbenches(createdWindow), () => createdWindow.selectedWorkbench);
+ 		}
+ 
+ 		// Existing window
+@@ -1740,6 +2030,21 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 
+ 		// Load it
+ 		window.load(configuration);
++		if (options.initialStartup && !options.filesToOpen && !window.projectHost && window instanceof CodeWindow && window.backupPath) {
++			const host = window;
++			const rememberedProject = this.stateService.getItem<string>(`${this.getProjectStateKey(host)}:active`);
++			if (!rememberedProject) {
++				return;
++			}
++			const disposables = new DisposableStore();
++			disposables.add(Event.once(host.onDidClose)(() => disposables.dispose()));
++			disposables.add(Event.once(host.onDidSignalReady)(() => {
++				disposables.dispose();
++				if (this.canLoadProject(host) && this.getLastActiveWindow() === host && !this.projectSelections.has(host)) {
++					void this.selectProject(host, URI.file(rememberedProject), true).catch(error => this.logService.warn('Could not restore active project', error));
++				}
++			}));
++		}
+ 	}
+ 
+ 	private resolveProfileForBrowserWindow(options: IOpenBrowserWindowOptions, workspace: IAnyWorkspaceIdentifier, defaultProfile: IUserDataProfile): Promise<IUserDataProfile> | IUserDataProfile {
+@@ -1760,7 +2065,11 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 		this.windows.delete(window.id);
+ 
+ 		// Emit
+-		this._onDidChangeWindowsCount.fire({ oldCount: this.getWindowCount() + 1, newCount: this.getWindowCount() });
++		if (!window.projectHost) {
++			this._onDidChangeWindowsCount.fire({ oldCount: this.getWindowCount() + 1, newCount: this.getWindowCount() });
++		} else {
++			this.notifyProjectWindowsChanged(window.projectHost);
++		}
+ 
+ 		// Clean up
+ 		disposables.dispose();
+@@ -1778,14 +2087,14 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 	getFocusedWindow(): ICodeWindow | undefined {
+ 		const window = BrowserWindow.getFocusedWindow();
+ 		if (window) {
+-			return this.getWindowById(window.id);
++			return this.getActiveWorkbench(window);
+ 		}
+ 
+ 		return undefined;
+ 	}
+ 
+ 	getLastActiveWindow(): ICodeWindow | undefined {
+-		return this.doGetLastActiveWindow(this.getWindows());
++		return this.doGetLastActiveWindow(this.getWindows().filter(window => !(window instanceof CodeWindow) || window === (window.projectHost ?? window).selectedWorkbench));
+ 	}
+ 
+ 	private getLastActiveWindowForAuthority(remoteAuthority: string | undefined): ICodeWindow | undefined {
+@@ -1823,7 +2132,7 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 	}
+ 
+ 	getWindowCount(): number {
+-		return this.windows.size;
++		return this.getWindows().filter(window => !window.projectHost).length;
+ 	}
+ 
+ 	getWindowById(windowId: number): ICodeWindow | undefined {
+@@ -1831,13 +2140,6 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 	}
+ 
+ 	getWindowByWebContents(webContents: WebContents): ICodeWindow | undefined {
+-		const browserWindow = BrowserWindow.fromWebContents(webContents);
+-		if (!browserWindow) {
+-			return undefined;
+-		}
+-
+-		const window = this.getWindowById(browserWindow.id);
+-
+-		return window?.matches(webContents) ? window : undefined;
++		return this.getWindows().find(window => window.matches(webContents));
+ 	}
+ }
+diff --git a/src/vs/platform/windows/electron-main/windowsStateHandler.ts b/src/vs/platform/windows/electron-main/windowsStateHandler.ts
+index 0336fb4b..35d235b0 100644
+--- a/src/vs/platform/windows/electron-main/windowsStateHandler.ts
++++ b/src/vs/platform/windows/electron-main/windowsStateHandler.ts
+@@ -167,7 +167,7 @@ export class WindowsStateHandler extends Disposable {
+ 			}
+ 
+ 			if (activeWindow) {
+-				currentWindowsState.lastActiveWindow = this.toWindowState(activeWindow);
++				currentWindowsState.lastActiveWindow = this.toWindowState(activeWindow.projectHost ?? activeWindow);
+ 
+ 				if (currentWindowsState.lastActiveWindow.uiState.mode === WindowMode.Fullscreen) {
+ 					displaysWithFullScreenWindow.add(currentWindowsState.lastActiveWindow.uiState.display); // always allow fullscreen for active window
+@@ -197,7 +197,7 @@ export class WindowsStateHandler extends Disposable {
+ 		// so if we ever want to persist the UI state of the last closed window (window count === 1), it has
+ 		// to come from the stored lastClosedWindowState on Win/Linux at least
+ 		if (this.windowsMainService.getWindowCount() > 1) {
+-			currentWindowsState.openedWindows = this.windowsMainService.getWindows().filter(window => !window.isExtensionDevelopmentHost).map(window => {
++			currentWindowsState.openedWindows = this.windowsMainService.getWindows().filter(window => !window.isExtensionDevelopmentHost && !window.projectHost).map(window => {
+ 				const windowState = this.toWindowState(window);
+ 
+ 				if (windowState.uiState.mode === WindowMode.Fullscreen) {
+@@ -225,7 +225,7 @@ export class WindowsStateHandler extends Disposable {
+ 
+ 	// See note on #onBeforeShutdown() for details how these events are flowing
+ 	private onBeforeCloseWindow(window: ICodeWindow): void {
+-		if (this.lifecycleMainService.quitRequested) {
++		if (window.projectHost || this.lifecycleMainService.quitRequested) {
+ 			return; // during quit, many windows close in parallel so let it be handled in the before-quit handler
+ 		}
+ 
+diff --git a/src/vs/workbench/browser/parts/sidebar/media/sidebarpart.css b/src/vs/workbench/browser/parts/sidebar/media/sidebarpart.css
+index decb51ab..3a8b15fa 100644
+--- a/src/vs/workbench/browser/parts/sidebar/media/sidebarpart.css
++++ b/src/vs/workbench/browser/parts/sidebar/media/sidebarpart.css
+@@ -8,6 +8,75 @@
+ 	visibility: hidden !important;
+ }
+ 
++.monaco-workbench .projects-section {
++	overflow: hidden;
++}
++
++.monaco-workbench .projects-heading {
++	display: flex;
++	align-items: center;
++	height: 26px;
++	padding: 0 6px;
++}
++
++.monaco-workbench .projects-section button {
++	display: flex;
++	align-items: center;
++	gap: 5px;
++	font: inherit;
++	color: inherit;
++	background: transparent;
++	border: 0;
++	padding: 0 4px;
++	cursor: pointer;
++}
++
++.monaco-workbench .projects-section button:focus-visible {
++	outline: 1px solid var(--vscode-focusBorder);
++	outline-offset: -1px;
++}
++
++.monaco-workbench .projects-section button:hover {
++	background: var(--vscode-list-hoverBackground);
++}
++
++.monaco-workbench .projects-section .projects-toggle {
++	flex: 1;
++	height: 22px;
++	font-size: 11px;
++	font-weight: 600;
++	text-transform: uppercase;
++}
++
++.monaco-workbench .projects-section .projects-add {
++	width: 22px;
++	height: 22px;
++	justify-content: center;
++}
++
++.monaco-workbench .projects-rows {
++	overflow: auto;
++}
++
++.monaco-workbench .projects-section .projects-row {
++	box-sizing: border-box;
++	width: 100%;
++	height: 22px;
++	padding-inline: 18px 8px;
++	text-align: start;
++}
++
++.monaco-workbench .projects-row[aria-current='true'] {
++	color: var(--vscode-list-inactiveSelectionForeground);
++	background: var(--vscode-list-inactiveSelectionBackground);
++}
++
++.monaco-workbench .projects-label {
++	overflow: hidden;
++	text-overflow: ellipsis;
++	white-space: nowrap;
++}
++
+ .monaco-workbench .part.sidebar .title-actions .actions-container {
+ 	justify-content: flex-end;
+ }
+diff --git a/src/vs/workbench/browser/parts/sidebar/projectsList.ts b/src/vs/workbench/browser/parts/sidebar/projectsList.ts
+new file mode 100644
+index 00000000..086b365d
+--- /dev/null
++++ b/src/vs/workbench/browser/parts/sidebar/projectsList.ts
+@@ -0,0 +1,175 @@
++/*---------------------------------------------------------------------------------------------
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, EventType } from '../../../../base/browser/dom.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { Emitter } from '../../../../base/common/event.js';
++import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { localize } from '../../../../nls.js';
++import { INativeHostService, IProjectSelection, IProjectWindow } from '../../../../platform/native/common/native.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
++
++const collapsedKey = 'workbench.projects.collapsed';
++
++export class ProjectsList extends Disposable {
++	readonly element = $('.projects-section');
++	private readonly toggle = $('button.projects-toggle', { type: 'button' });
++	private readonly chevron = $('span');
++	private readonly add = $('button.projects-add', { type: 'button' });
++	private readonly rows = $('.projects-rows');
++	private readonly rowListeners = this._register(new DisposableStore());
++	private readonly _onDidChangeHeight = this._register(new Emitter<void>());
++	readonly onDidChangeHeight = this._onDidChangeHeight.event;
++	private collapsed: boolean;
++	private projects: readonly IProjectWindow[] | undefined;
++	private projectHostId: number | undefined;
++	private lastSelection: IProjectSelection | undefined;
++	private readonly projectRows = new Map<string | undefined, HTMLElement>();
++	private readonly pendingSelections = new WeakMap<HTMLElement, object>();
++	private selectedRow: HTMLElement | undefined;
++	private refreshVersion = 0;
++	private opening = false;
++
++	constructor(
++		@INativeHostService private readonly nativeHostService: INativeHostService,
++		@INotificationService private readonly notificationService: INotificationService,
++		@IStorageService private readonly storageService: IStorageService,
++	) {
++		super();
++		this.element.hidden = true;
++		this.collapsed = storageService.getBoolean(collapsedKey, StorageScope.APPLICATION, false);
++
++		const heading = $('.projects-heading');
++		this.chevron.setAttribute('aria-hidden', 'true');
++		this.toggle.append(this.chevron, document.createTextNode(localize('projects', "Projects")));
++		this.add.append($('span', { 'aria-hidden': 'true', class: ThemeIcon.asClassName(Codicon.add) }));
++		this.add.title = localize('addProject', "Add Project");
++		this.add.setAttribute('aria-label', this.add.title);
++		heading.append(this.toggle, this.add);
++		this.element.append(heading, this.rows);
++		this.updateCollapsed();
++
++		this._register(addDisposableListener(this.toggle, EventType.CLICK, () => {
++			this.storageService.store(collapsedKey, !this.collapsed, StorageScope.APPLICATION, StorageTarget.USER);
++			this.readCollapsed();
++		}));
++		this._register(addDisposableListener(this.add, EventType.CLICK, () => this.open(() => this.nativeHostService.addProjectWindow())));
++		this._register(storageService.onDidChangeValue(StorageScope.APPLICATION, collapsedKey, this._store)(() => this.readCollapsed()));
++		this._register(nativeHostService.onDidChangeProjectWindows(id => {
++			if (id === nativeHostService.windowId) {
++				void this.refresh();
++			}
++		}));
++		this._register(nativeHostService.onDidChangeProjectSelection(selection => {
++			if (this.projectHostId !== undefined && selection.hostId !== this.projectHostId) {
++				return;
++			}
++			this.lastSelection = selection;
++			if (selection.hostId === this.projectHostId) {
++				this.setSelectedRow(this.projectRows.get(selection.folder));
++			}
++		}));
++		void this.refresh();
++	}
++
++	private readCollapsed(): void {
++		this.collapsed = this.storageService.getBoolean(collapsedKey, StorageScope.APPLICATION, false);
++		this.updateCollapsed();
++		this._onDidChangeHeight.fire();
++	}
++
++	private updateCollapsed(): void {
++		this.rows.hidden = this.collapsed;
++		this.toggle.setAttribute('aria-expanded', String(!this.collapsed));
++		this.chevron.className = ThemeIcon.asClassName(this.collapsed ? Codicon.chevronRight : Codicon.chevronDown);
++	}
++
++	private async open(action: () => Promise<void>): Promise<void> {
++		if (this.opening) {
++			return;
++		}
++		this.opening = true;
++		try {
++			await action();
++		} catch (error) {
++			this.notificationService.error(error);
++		} finally {
++			this.opening = false;
++		}
++	}
++
++	private async select(project: IProjectWindow, row: HTMLElement, icon: HTMLElement): Promise<void> {
++		const selection = {};
++		this.pendingSelections.set(row, selection);
++		row.setAttribute('aria-busy', 'true');
++		icon.className = ThemeIcon.asClassName(ThemeIcon.modify(Codicon.loading, 'spin'));
++		try {
++			await this.nativeHostService.selectProjectWindow(project.folder);
++		} catch (error) {
++			this.notificationService.error(error);
++		} finally {
++			if (this.pendingSelections.get(row) === selection) {
++				this.pendingSelections.delete(row);
++				row.removeAttribute('aria-busy');
++				icon.className = ThemeIcon.asClassName(Codicon.folder);
++			}
++		}
++	}
++
++	private async refresh(): Promise<void> {
++		const version = ++this.refreshVersion;
++		const lastSelection = this.lastSelection;
++		const group = await this.nativeHostService.getProjectWindows();
++		if (version !== this.refreshVersion || this._store.isDisposed) {
++			return;
++		}
++		this.projectHostId = group?.hostId;
++		this.projects = group?.projects;
++		this.element.hidden = !group;
++		this.rowListeners.clear();
++		this.projectRows.clear();
++		this.selectedRow = undefined;
++		this.rows.replaceChildren();
++		for (const project of group?.projects ?? []) {
++			const row = $('button.projects-row', { type: 'button', title: project.folder ?? project.label });
++			row.setAttribute('aria-current', 'false');
++			const icon = $('span', { 'aria-hidden': 'true', class: ThemeIcon.asClassName(Codicon.folder) });
++			const label = $('span.projects-label', undefined, project.label);
++			row.append(icon, label);
++			this.rows.appendChild(row);
++			this.projectRows.set(project.folder, row);
++			if (project.selected) {
++				this.setSelectedRow(row);
++			}
++			this.rowListeners.add(addDisposableListener(row, EventType.CLICK, () => this.select(project, row, icon)));
++		}
++		const selection = this.lastSelection;
++		if (selection && selection !== lastSelection && selection.hostId === this.projectHostId) {
++			this.setSelectedRow(this.projectRows.get(selection.folder));
++		}
++		this._onDidChangeHeight.fire();
++	}
++
++	private setSelectedRow(row: HTMLElement | undefined): void {
++		if (this.selectedRow !== row) {
++			this.selectedRow?.setAttribute('aria-current', 'false');
++			row?.setAttribute('aria-current', 'true');
++			this.selectedRow = row;
++		}
++	}
++
++	layout(availableHeight: number): number {
++		if (!this.projects) {
++			return 0;
++		}
++		const headingHeight = 26;
++		const rowHeight = 22;
++		const height = Math.min(headingHeight + (this.collapsed ? 0 : this.projects.length * rowHeight), Math.max(0, Math.floor(availableHeight / 3)));
++		this.element.style.height = `${height}px`;
++		this.rows.style.maxHeight = `${Math.max(0, height - headingHeight)}px`;
++		return height;
++	}
++}
+diff --git a/src/vs/workbench/browser/parts/sidebar/sidebarPart.ts b/src/vs/workbench/browser/parts/sidebar/sidebarPart.ts
+index cd93a447..5de156ee 100644
+--- a/src/vs/workbench/browser/parts/sidebar/sidebarPart.ts
++++ b/src/vs/workbench/browser/parts/sidebar/sidebarPart.ts
+@@ -5,6 +5,9 @@
+ 
+ import './media/sidebarpart.css';
+ import './sidebarActions.js';
++import { ProjectsList } from './projectsList.js';
++import { isNative } from '../../../../base/common/platform.js';
++import { ILayoutContentResult } from '../../part.js';
+ import { ActivityBarPosition, IWorkbenchLayoutService, LayoutSettings, Parts, Position as SideBarPosition } from '../../../services/layout/browser/layoutService.js';
+ import { SidebarFocusContext, ActiveViewletContext } from '../../../common/contextkeys.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+@@ -70,6 +73,7 @@ export class SidebarPart extends AbstractPaneCompositePart {
+ 
+ 	private readonly activityBarPart = this._register(this.instantiationService.createInstance(ActivitybarPart, this.location, this));
+ 	private readonly visibleViewContainersTracker: VisibleViewContainersTracker;
++	private projectsList: ProjectsList | undefined;
+ 	private readonly primarySideBarSashClassDisposable = this._register(new MutableDisposable());
+ 
+ 	//#endregion
+@@ -191,6 +195,25 @@ export class SidebarPart extends AbstractPaneCompositePart {
+ 		super.layout(width, height, top, left);
+ 	}
+ 
++	override create(parent: HTMLElement): void {
++		super.create(parent);
++		if (isNative) {
++			this.projectsList = this._register(this.instantiationService.createInstance(ProjectsList));
++			parent.prepend(this.projectsList.element);
++			this._register(this.projectsList.onDidChangeHeight(() => {
++				const dimension = this.getRelayoutDimension();
++				if (dimension && this.contentPosition) {
++					this.layout(dimension.width, dimension.height, this.contentPosition.top, this.contentPosition.left);
++				}
++			}));
++		}
++	}
++
++	protected override layoutContents(width: number, height: number): ILayoutContentResult {
++		const projectsHeight = this.projectsList?.layout(height) ?? 0;
++		return super.layoutContents(width, height - projectsHeight);
++	}
++
+ 	override setBoundarySashes(sashes: IBoundarySashes): void {
+ 		super.setBoundarySashes?.(sashes);
+ 
+diff --git a/src/vs/workbench/contrib/terminal/browser/terminalService.ts b/src/vs/workbench/contrib/terminal/browser/terminalService.ts
+index 08dd4027..d1f35b40 100644
+--- a/src/vs/workbench/contrib/terminal/browser/terminalService.ts
++++ b/src/vs/workbench/contrib/terminal/browser/terminalService.ts
+@@ -225,6 +225,10 @@ export class TerminalService extends Disposable implements ITerminalService {
+ 		this._terminalCountContextKey = TerminalContextKeys.count.bindTo(this._contextKeyService);
+ 
+ 		this._register(_lifecycleService.onBeforeShutdown(async e => e.veto(this._onBeforeShutdown(e.reason), 'veto.terminal')));
++		this._register(_lifecycleService.onShutdownVeto(() => {
++			this._isShuttingDown = false;
++			this._saveState();
++		}));
+ 		this._register(_lifecycleService.onWillShutdown(e => this._onWillShutdown(e)));
+ 
+ 		this._initializePrimaryBackend();
+diff --git a/src/vs/workbench/electron-browser/desktop.contribution.ts b/src/vs/workbench/electron-browser/desktop.contribution.ts
+index 0580fa6a..475bf941 100644
+--- a/src/vs/workbench/electron-browser/desktop.contribution.ts
++++ b/src/vs/workbench/electron-browser/desktop.contribution.ts
+@@ -295,6 +295,12 @@ import product from '../../platform/product/common/product.js';
+ 				'description': localize('dialogStyle', "Adjust the appearance of dialogs to be native by the OS or custom."),
+ 				agentsWindow: { default: 'custom' },
+ 			},
++			'window.preloadProjects': {
++				'type': 'boolean',
++				'default': false,
++				'scope': ConfigurationScope.APPLICATION,
++				'description': localize('preloadProjects', "Load saved projects in the background after the main workbench is idle. Extensions and automatic tasks in trusted project folders may start before you select a project."),
++			},
+ 			'window.nativeTabs': {
+ 				'type': 'boolean',
+ 				'default': false,
+diff --git a/src/vs/workbench/electron-browser/window.ts b/src/vs/workbench/electron-browser/window.ts
+index b60c0adc..c0a1cf4b 100644
+--- a/src/vs/workbench/electron-browser/window.ts
++++ b/src/vs/workbench/electron-browser/window.ts
+@@ -7,7 +7,7 @@ import './media/window.css';
+ import { localize } from '../../nls.js';
+ import { URI } from '../../base/common/uri.js';
+ import { equals } from '../../base/common/objects.js';
+-import { EventType, EventHelper, addDisposableListener, ModifierKeyEmitter, getActiveElement, hasWindow, getWindowById, getWindows, $ } from '../../base/browser/dom.js';
++import { EventType, EventHelper, addDisposableListener, ModifierKeyEmitter, getActiveElement, hasWindow, getWindowById, getWindows, runWhenWindowIdle, $ } from '../../base/browser/dom.js';
+ import { Action, Separator, WorkbenchActionExecutedClassification, WorkbenchActionExecutedEvent } from '../../base/common/actions.js';
+ import { IFileService } from '../../platform/files/common/files.js';
+ import { EditorResourceAccessor, IUntitledTextResourceEditorInput, SideBySideEditor, pathsToEditors, IResourceDiffEditorInput, IUntypedEditorInput, IEditorPane, isResourceEditorInput, IResourceMergeEditorInput } from '../common/editor.js';
+@@ -695,6 +695,9 @@ export class NativeWindow extends BaseWindow {
+ 		this.lifecycleService.when(LifecyclePhase.Restored).then(() => {
+ 			this.sharedProcessService.notifyRestored();
+ 			this.utilityProcessWorkerWorkbenchService.notifyRestored();
++			this._register(runWhenWindowIdle(mainWindow, () => {
++				void this.nativeHostService.notifyProjectIdle();
++			}, 2500));
+ 		});
+ 
+ 		// Check for situations that are worth warning the user about
+diff --git a/src/vs/workbench/services/lifecycle/electron-browser/lifecycleService.ts b/src/vs/workbench/services/lifecycle/electron-browser/lifecycleService.ts
+index 2495e023..7cf1d1f1 100644
+--- a/src/vs/workbench/services/lifecycle/electron-browser/lifecycleService.ts
++++ b/src/vs/workbench/services/lifecycle/electron-browser/lifecycleService.ts
+@@ -60,6 +60,11 @@ export class NativeLifecycleService extends AbstractLifecycleService {
+ 			}
+ 		});
+ 
++		ipcRenderer.on('vscode:onUnloadCanceled', () => {
++			this.shutdownReason = undefined;
++			this._onShutdownVeto.fire();
++		});
++
+ 		// Main side indicates that we will indeed shutdown
+ 		ipcRenderer.on('vscode:onWillUnload', async (event: unknown, ...args: unknown[]) => {
+ 			const reply = args[0] as { replyChannel: string; reason: ShutdownReason };
+diff --git a/src/vs/workbench/test/electron-browser/workbenchTestServices.ts b/src/vs/workbench/test/electron-browser/workbenchTestServices.ts
+index a3c9626f..6e5569ab 100644
+--- a/src/vs/workbench/test/electron-browser/workbenchTestServices.ts
++++ b/src/vs/workbench/test/electron-browser/workbenchTestServices.ts
+@@ -72,6 +72,8 @@ export class TestNativeHostService implements INativeHostService {
+ 	readonly onDidMaximizeWindow: Event<number> = Event.None;
+ 	readonly onDidUnmaximizeWindow: Event<number> = Event.None;
+ 	readonly onDidFocusMainWindow: Event<number> = Event.None;
++	readonly onDidChangeProjectWindows: Event<number> = Event.None;
++	readonly onDidChangeProjectSelection = Event.None;
+ 	readonly onDidBlurMainWindow: Event<number> = Event.None;
+ 	readonly onDidFocusMainOrAuxiliaryWindow: Event<number> = Event.None;
+ 	readonly onDidBlurMainOrAuxiliaryWindow: Event<number> = Event.None;
+@@ -99,6 +101,11 @@ export class TestNativeHostService implements INativeHostService {
+ 	async getActiveWindowPosition(): Promise<IRectangle | undefined> { return undefined; }
+ 	async getNativeWindowHandle(windowId: number): Promise<VSBuffer | undefined> { return undefined; }
+ 
++	async getProjectWindows(): Promise<undefined> { return undefined; }
++	async notifyProjectIdle(): Promise<void> { }
++	async addProjectWindow(): Promise<void> { }
++	async selectProjectWindow(): Promise<void> { }
++
+ 	openWindow(options?: IOpenEmptyWindowOptions): Promise<void>;
+ 	openWindow(toOpen: IWindowOpenable[], options?: IOpenWindowOptions): Promise<void>;
+ 	openWindow(arg1?: IOpenEmptyWindowOptions | IWindowOpenable[], arg2?: IOpenWindowOptions): Promise<void> {
