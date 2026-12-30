@@ -1,21 +1,59 @@
-<div id="vscodium-logo" align="center">
+<div align="center">
    <br />
-   <img src="./icons/stable/codium_cnl.svg" alt="VSCodium Logo" width="200"/>
-   <h1>VSCodium</h1>
-   <h3>Free/Libre Open Source Software Binaries of Visual Studio Code</h3>
+   <img src="./icons/stable/codium_cnl.svg" alt="VSCodium logo" width="140"/>
+   <h1>VSCodium with Projects</h1>
+   <p><b>All your projects in one editor window.</b></p>
+   <p>
+      <a href="#what-it-adds">What it adds</a> ·
+      <a href="#measured">Measured</a> ·
+      <a href="#limits">Limits</a> ·
+      <a href="#build">Build</a> ·
+      <a href="#about-vscodium">About VSCodium</a>
+   </p>
 </div>
 
-<div id="badges" align="center">
+An unofficial version of [VSCodium](https://github.com/VSCodium/vscodium), based on VS Code 1.143. It keeps several projects open in one window, so you click between them instead of hunting for the right window.
 
-[![current release](https://img.shields.io/github/release/vscodium/vscodium.svg)](https://github.com/vscodium/vscodium/releases)
-[![license](https://img.shields.io/github/license/VSCodium/vscodium.svg)](https://github.com/VSCodium/vscodium/blob/master/LICENSE)
-[![Gitter](https://img.shields.io/gitter/room/vscodium/vscodium.svg)](https://gitter.im/VSCodium/Lobby)
-[![codium](https://snapcraft.io//codium/badge.svg)](https://snapcraft.io/codium)
-[![codium](https://snapcraft.io//codium/trending.svg?name=0)](https://snapcraft.io/codium)
+## <a id="what-it-adds"></a>What it adds
 
-</div>
+- **Projects in the sidebar.** Each project keeps its own files, unsaved edits and terminals. Commands keep running while you work in another project.
+- **Everything comes back.** Quit and reopen, and your projects return with their open files. As in VS Code, running commands stop when you quit.
+- **Import from VS Code.** On first start it offers to bring over your open windows, files, settings, shortcuts and extensions. It also reads VS Code Insiders and Cursor, and never changes the originals.
 
-**This is not a fork. This is a repository of scripts to automatically build [Microsoft's `vscode` repository](https://github.com/microsoft/vscode) into freely-licensed binaries with a community-driven default configuration.**
+## <a id="measured"></a>Measured
+
+Eight real projects with 26 open files, on an Apple silicon Mac with 32 GB of memory, December 2026.
+
+![Memory with the same eight projects open: VS Code in 8 windows 7.1 GB, this build in 1 window 5.7 GB](./docs/images/projects-memory.svg)
+
+| | Result |
+| :-- | --: |
+| Switch to an open project, typical | 39 ms |
+| Switch to an open project, slowest of 80 | 119 ms |
+| Open a project the first time | 0.8 to 1.5 s |
+| The same, with all extensions on and the Mac very busy | 1 to 12 s |
+| Import 8 projects and 23 extensions | 54 to 110 s |
+| Projects back after a restart | 8 of 8 |
+
+<details><summary>How these were measured</summary>
+
+- **Memory** is the figure Activity Monitor shows, added up over every process each app started. Both apps were freshly started with the same projects, files and extensions. This build is the average of two runs (5.7 and 5.8 GB), VS Code is one run.
+- **Switching** is timed from the click until the project is drawn: 40 switches in each of two runs.
+- **Opening** was timed with some extensions off, then twice more with all of them on while the Mac was busy.
+
+</details>
+
+## <a id="limits"></a>Limits
+
+- Only tested on Apple silicon Macs. The Windows and Linux builds have not been tried.
+- Source control, tasks, debugging and very large projects have not been tested across several projects yet.
+- Some Microsoft extensions, such as Pylance and Remote SSH, are only licensed for Microsoft's own editors, so the import lists them but does not install them.
+
+## <a id="about-vscodium"></a>About VSCodium
+
+The rest of this page is from the original VSCodium project. **Its install commands and downloads give you the original VSCodium, without the features above.**
+
+**VSCodium is a repository of scripts to automatically build [Microsoft's `vscode` repository](https://github.com/microsoft/vscode) into freely-licensed binaries with a community-driven default configuration.**
 
 ## Table of Contents
 

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 150" role="img" aria-label="Memory with the same eight projects open: VS Code in 8 windows 7.1 GB, this build in 1 window 5.7 GB">
+  <style>text{font:16px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1f2328}.v{font-weight:600}.a{fill:#2a78d6}.b{fill:#8c959f}@media(prefers-color-scheme:dark){text{fill:#e6edf3}.a{fill:#3987e5}.b{fill:#6e7681}}</style>
+  <text x="0" y="22">VS Code, 8 windows</text>
+  <rect class="b" x="0" y="32" width="620" height="28" rx="4"/>
+  <text class="v" x="630" y="52">7.1 GB</text>
+  <text x="0" y="94">This build, 1 window</text>
+  <rect class="a" x="0" y="104" width="498" height="28" rx="4"/>
+  <text class="v" x="508" y="124">5.7 GB</text>
+</svg>
