@@ -1,0 +1,1201 @@
+diff --git a/build/lib/i18n.resources.json b/build/lib/i18n.resources.json
+index 8faccae..60c7968 100644
+--- a/build/lib/i18n.resources.json
++++ b/build/lib/i18n.resources.json
+@@ -46,6 +46,10 @@
+ 			"name": "vs/workbench/contrib/callHierarchy",
+ 			"project": "vscode-workbench"
+ 		},
++		{
++			"name": "vs/workbench/contrib/editorImport",
++			"project": "vscode-workbench"
++		},
+ 		{
+ 			"name": "vs/workbench/contrib/typeHierarchy",
+ 			"project": "vscode-workbench"
+diff --git a/src/vs/platform/editorImport/common/editorImport.ts b/src/vs/platform/editorImport/common/editorImport.ts
+new file mode 100644
+index 0000000..e1758bb
+--- /dev/null
++++ b/src/vs/platform/editorImport/common/editorImport.ts
+@@ -0,0 +1,201 @@
++/*---------------------------------------------------------------------------------------------
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { JSONPath, parse, ParseError } from '../../../base/common/json.js';
++import { applyEdits, setProperty } from '../../../base/common/jsonEdit.js';
++import { FormattingOptions } from '../../../base/common/jsonFormatter.js';
++import { equals } from '../../../base/common/objects.js';
++import { URI } from '../../../base/common/uri.js';
++
++/** An editor on this machine that settings, extensions and open windows can be imported from. */
++export interface IEditorImportSource {
++	readonly id: string;
++	readonly name: string;
++}
++
++export interface IEditorImportExtension {
++	readonly id: string;
++	/** Path of the installed extension in the other editor. */
++	readonly path: string | undefined;
++	readonly disabled: boolean;
++}
++
++/** What was open in one window of the other editor. */
++export interface IEditorImportEditors {
++	/** Files as `file:` URIs and browser tabs as `http(s):` URLs, in tab order. */
++	readonly resources: readonly string[];
++	readonly active?: string;
++}
++
++export interface IEditorImportFolder extends IEditorImportEditors {
++	readonly path: string;
++}
++
++export interface IEditorImportData {
++	/** Raw `settings.json`, comments included. */
++	readonly settings: string | undefined;
++	readonly keybindings: string | undefined;
++	readonly snippets: readonly { readonly name: string; readonly content: string }[];
++	readonly extensions: readonly IEditorImportExtension[];
++	readonly layout: { readonly [key: string]: string };
++	/** Raw `history.recentlyOpenedPathsList` value. */
++	readonly recentlyOpened: string | undefined;
++	/** Folders open in the other editor's windows, last active first. */
++	readonly folders: readonly IEditorImportFolder[];
++	/** Open windows that cannot become a project: multi-root workspaces, remote and missing folders. */
++	readonly skippedWindows: readonly string[];
++}
++
++// Features this product does not have, or decides on its own.
++const ignoredSettings = ['chat.', 'inlineChat.', 'github.copilot', 'copilot.', 'telemetry.', 'settingsSync.', 'remote.tunnels.', 'update.', 'cursor.', 'cursorai.', 'window.preloadProjects'];
++const ignoredExtensions = ['github.copilot', 'ms-vsliveshare.', 'visualstudioexptteam.', 'anysphere.'];
++const layoutKeys = ['views.customizations', 'workbench.activity.pinnedViewlets2', 'workbench.auxiliarybar.pinnedPanels', 'workbench.panel.pinnedPanels', 'workbench.panel.alignment', 'workbench.statusbar.hidden'];
++
++const jsonOptions = { allowTrailingComma: true, allowEmptyContent: true };
++
++export function isImportableSetting(key: string): boolean {
++	return !ignoredSettings.some(prefix => key.startsWith(prefix));
++}
++
++export function isImportableExtension(id: string): boolean {
++	return !ignoredExtensions.some(prefix => id.toLowerCase().startsWith(prefix));
++}
++
++/** View locations and visibility. Leaves out trust decisions and sign-ins, which stay with the user. */
++export function isLayoutStorageKey(key: string): boolean {
++	return layoutKeys.includes(key) || (key.endsWith('.hidden') && isImportableSetting(key));
++}
++
++function parseValid(text: string | undefined): unknown {
++	if (!text) {
++		return undefined;
++	}
++	const errors: ParseError[] = [];
++	const value: unknown = parse(text, errors, jsonOptions);
++	return errors.length ? undefined : value;
++}
++
++function isObject(value: unknown): value is Record<string, unknown> {
++	return typeof value === 'object' && value !== null && !Array.isArray(value);
++}
++
++export function parseImportedSettings(text: string | undefined): Map<string, unknown> {
++	const result = new Map<string, unknown>();
++	const settings = parseValid(text);
++	if (isObject(settings)) {
++		for (const [key, value] of Object.entries(settings)) {
++			if (!isImportableSetting(key)) {
++				continue;
++			}
++			result.set(key, key.startsWith('[') && isObject(value)
++				? Object.fromEntries(Object.entries(value).filter(([key]) => isImportableSetting(key)))
++				: value);
++		}
++	}
++	return result;
++}
++
++export function parseImportedKeybindings(text: string | undefined): Record<string, unknown>[] {
++	const keybindings = parseValid(text);
++	return Array.isArray(keybindings) ? keybindings.filter(isObject).filter(({ command }) => {
++		const id = typeof command === 'string' ? command.replace(/^-/, '') : '';
++		return !id.startsWith('github.copilot') && !id.startsWith('inlineChat.') && !id.includes('.chat.');
++	}) : [];
++}
++
++function edit(text: string, path: JSONPath, value: unknown, options: FormattingOptions): string {
++	return applyEdits(text, setProperty(text, path, value, options));
++}
++
++/** Sets each imported setting and keeps the other settings and the comments. */
++export function mergeSettings(current: string, imported: ReadonlyMap<string, unknown>, options: FormattingOptions): string {
++	let text = current.trim() ? current : '{}';
++	if (!isObject(parseValid(text))) {
++		throw new Error('settings.json is not valid JSON');
++	}
++	for (const [key, value] of imported) {
++		text = edit(text, [key], value, options);
++	}
++	return text;
++}
++
++/** Appends the keybindings that are not there yet. */
++export function mergeKeybindings(current: string, imported: readonly Record<string, unknown>[], options: FormattingOptions): { readonly text: string; readonly added: number } {
++	let text = current.trim() ? current : '[]';
++	let existing = parseValid(text);
++	if (existing === undefined && parse(text, [], jsonOptions) === undefined) {
++		// Only comments, as in the file VS Code creates
++		text = `${text.trimEnd()}\n[]`;
++		existing = [];
++	}
++	if (!Array.isArray(existing)) {
++		throw new Error('keybindings.json is not valid JSON');
++	}
++	let added = 0;
++	for (const keybinding of imported) {
++		if (!existing.some(other => equals(other, keybinding))) {
++			text = edit(text, [existing.length + added], keybinding, options);
++			added++;
++		}
++	}
++	return { text, added };
++}
++
++interface ISerializedGroup {
++	readonly id?: number;
++	readonly editors?: readonly { readonly id: string; readonly value: string }[];
++	readonly mru?: readonly number[];
++}
++
++/** Reads the files and web pages out of the stored state of an editor area (`memento/workbench.parts.editor`). */
++export function parseOpenEditors(state: string | undefined): IEditorImportEditors {
++	const resources: string[] = [];
++	let active: string | undefined;
++	let fallback: string | undefined;
++	try {
++		const part = JSON.parse(state ?? '{}')['editorpart.state'];
++		const visit = (node: { type?: string; data?: unknown } | undefined): void => {
++			if (node?.type === 'branch' && Array.isArray(node.data)) {
++				node.data.forEach(visit);
++			} else if (node?.type === 'leaf' && isObject(node.data)) {
++				const group = node.data as ISerializedGroup;
++				const ofGroup = (group.editors ?? []).map(editor => getEditorResource(editor.id, editor.value));
++				for (const resource of ofGroup) {
++					if (resource && !resources.includes(resource)) {
++						resources.push(resource);
++					}
++				}
++				// The most recently used editor can be one that is not imported, such as a webview
++				const lastUsed = (group.mru ?? []).map(index => ofGroup[index]).find(resource => !!resource);
++				fallback ??= lastUsed;
++				if (group.id === part.activeGroup) {
++					active = lastUsed;
++				}
++			}
++		};
++		visit(part?.serializedGrid?.root);
++	} catch {
++		// Not a state this version understands: open the folder without its editors
++	}
++	return { resources, active: active ?? fallback };
++}
++
++function getEditorResource(id: string, serialized: string): string | undefined {
++	let value: Record<string, unknown>;
++	try {
++		value = JSON.parse(serialized);
++	} catch {
++		return undefined;
++	}
++	if (id === 'workbench.editorinputs.browser') {
++		return typeof value.url === 'string' && /^https?:\/\//i.test(value.url) ? value.url : undefined;
++	}
++	const resource = id === 'workbench.editors.files.fileEditorInput' ? value.resourceJSON
++		: id === 'workbench.input.notebook' ? value.resource
++			: undefined;
++	if (!isObject(resource) || resource.scheme !== 'file' || typeof resource.path !== 'string') {
++		return undefined;
++	}
++	return URI.from({ scheme: 'file', path: resource.path, authority: typeof resource.authority === 'string' ? resource.authority : undefined }).toString();
++}
+diff --git a/src/vs/platform/editorImport/node/editorImportReader.ts b/src/vs/platform/editorImport/node/editorImportReader.ts
+new file mode 100644
+index 0000000..ace2b08
+--- /dev/null
++++ b/src/vs/platform/editorImport/node/editorImportReader.ts
+@@ -0,0 +1,217 @@
++/*---------------------------------------------------------------------------------------------
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { promises as fs } from 'fs';
++import { isEqual as isEqualPath } from '../../../base/common/extpath.js';
++import { join } from '../../../base/common/path.js';
++import { isLinux, isMacintosh, isWindows } from '../../../base/common/platform.js';
++import { URI } from '../../../base/common/uri.js';
++import { ILogService } from '../../log/common/log.js';
++import { IEditorImportData, IEditorImportExtension, IEditorImportFolder, IEditorImportSource, isImportableExtension, isLayoutStorageKey, parseOpenEditors } from '../common/editorImport.js';
++
++interface ISourcePaths extends IEditorImportSource {
++	readonly userDataPath: string;
++	readonly extensionsPath: string;
++	readonly sharedStoragePath: string;
++}
++
++interface IStoredWindow {
++	readonly folder?: string;
++	readonly workspaceIdentifier?: { readonly configURIPath?: string };
++	readonly remoteAuthority?: string;
++}
++
++const recentlyOpenedKey = 'history.recentlyOpenedPathsList';
++const editorsKey = 'memento/workbench.parts.editor';
++
++/**
++ * Reads what another VS Code based editor stores on this machine. Never writes to it: files are only
++ * read and its databases are opened read-only, so it can keep running.
++ */
++export class EditorImportReader {
++
++	constructor(
++		private readonly userHome: string,
++		private readonly ownUserDataPath: string,
++		private readonly logService: ILogService
++	) { }
++
++	async getSources(): Promise<IEditorImportSource[]> {
++		const found = await Promise.all(this.getCandidates().map(async source => await exists(join(source.userDataPath, 'User')) ? source : undefined));
++		return found.filter(source => source !== undefined).map(({ id, name }) => ({ id, name }));
++	}
++
++	async read(id: string): Promise<IEditorImportData> {
++		const source = this.getCandidates().find(source => source.id === id);
++		if (!source) {
++			throw new Error(`Unknown editor ${id}`);
++		}
++		const user = join(source.userDataPath, 'User');
++		const globalStorage = join(user, 'globalStorage', 'state.vscdb');
++		const [settings, keybindings, snippets, global, shared, windows] = await Promise.all([
++			readText(join(user, 'settings.json')),
++			readText(join(user, 'keybindings.json')),
++			this.readSnippets(join(user, 'snippets')),
++			this.readStorage(globalStorage),
++			this.readStorage(source.sharedStoragePath, [recentlyOpenedKey]),
++			this.readWindows(user)
++		]);
++		return {
++			settings,
++			keybindings,
++			snippets,
++			extensions: await this.readExtensions(source.extensionsPath, global.get('extensionsIdentifiers/disabled')),
++			layout: this.readLayout(global),
++			recentlyOpened: shared.get(recentlyOpenedKey) ?? global.get(recentlyOpenedKey),
++			...windows
++		};
++	}
++
++	private getCandidates(): ISourcePaths[] {
++		const appData = isWindows ? process.env['APPDATA'] ?? join(this.userHome, 'AppData', 'Roaming')
++			: isMacintosh ? join(this.userHome, 'Library', 'Application Support')
++				: process.env['XDG_CONFIG_HOME'] ?? join(this.userHome, '.config');
++		const source = (id: string, name: string, userData: string, dataFolder: string): ISourcePaths => ({
++			id,
++			name,
++			userDataPath: join(appData, userData),
++			extensionsPath: join(this.userHome, dataFolder, 'extensions'),
++			sharedStoragePath: join(this.userHome, `${dataFolder}-shared`, 'sharedStorage', 'state.vscdb')
++		});
++		return [
++			source('vscode', 'Visual Studio Code', 'Code', '.vscode'),
++			source('vscode-insiders', 'Visual Studio Code - Insiders', 'Code - Insiders', '.vscode-insiders'),
++			source('cursor', 'Cursor', 'Cursor', '.cursor')
++		].filter(source => !isEqualPath(source.userDataPath, this.ownUserDataPath, !isLinux));
++	}
++
++	private async readSnippets(folder: string): Promise<{ name: string; content: string }[]> {
++		const names = (await readDirectory(folder)).filter(name => name.endsWith('.json') || name.endsWith('.code-snippets'));
++		const snippets = await Promise.all(names.map(async name => ({ name, content: await readText(join(folder, name)) })));
++		return snippets.flatMap(({ name, content }) => content === undefined ? [] : [{ name, content }]);
++	}
++
++	private async readExtensions(folder: string, disabled: string | undefined): Promise<IEditorImportExtension[]> {
++		const entries = parseJson<{ identifier?: { id?: string }; version?: string; relativeLocation?: string; location?: { path?: string } }[]>(await readText(join(folder, 'extensions.json')));
++		const disabledIds = new Set((parseJson<{ id?: string }[]>(disabled) ?? []).map(({ id }) => id?.toLowerCase()));
++		const extensions = new Map<string, IEditorImportExtension>();
++		for (const entry of Array.isArray(entries) ? entries : []) {
++			const id = entry.identifier?.id;
++			if (id && isImportableExtension(id)) {
++				// The last entry wins, as when VS Code reads the file
++				extensions.set(id.toLowerCase(), {
++					id,
++					path: entry.relativeLocation ? join(folder, entry.relativeLocation) : entry.location?.path ? URI.file(entry.location.path).fsPath : undefined,
++					disabled: disabledIds.has(id.toLowerCase())
++				});
++			}
++		}
++		return [...extensions.values()].sort((a, b) => a.id.localeCompare(b.id));
++	}
++
++	private readLayout(storage: ReadonlyMap<string, string>): { [key: string]: string } {
++		// 0 is StorageTarget.USER: the entries that belong to the user rather than to this machine
++		const targets = parseJson<{ [key: string]: number }>(storage.get('__$__targetStorageMarker')) ?? {};
++		return Object.fromEntries([...storage].filter(([key]) => targets[key] === 0 && isLayoutStorageKey(key)));
++	}
++
++	private async readWindows(user: string): Promise<Pick<IEditorImportData, 'folders' | 'skippedWindows'>> {
++		const state = parseJson<{ windowsState?: { lastActiveWindow?: IStoredWindow; openedWindows?: IStoredWindow[] } }>(await readText(join(user, 'globalStorage', 'storage.json')))?.windowsState;
++		const folders = new Map<string, URI>();
++		const skippedWindows = new Set<string>();
++		for (const window of [state?.lastActiveWindow, ...(state?.openedWindows ?? [])]) {
++			const location = window?.folder ?? window?.workspaceIdentifier?.configURIPath;
++			if (!window || !location) {
++				continue; // empty window
++			}
++			const uri = URI.parse(location);
++			if (window.folder && !window.remoteAuthority && uri.scheme === 'file' && await isDirectory(uri.fsPath)) {
++				folders.set(uri.toString(), uri);
++			} else {
++				skippedWindows.add(uri.scheme === 'file' ? uri.fsPath : uri.toString(true));
++			}
++		}
++		const storages = await this.findWorkspaceStorages(join(user, 'workspaceStorage'), folders);
++		return {
++			folders: await Promise.all([...folders].map(async ([key, uri]): Promise<IEditorImportFolder> => {
++				const storage = storages.get(key);
++				const editors = storage ? (await this.readStorage(storage, [editorsKey])).get(editorsKey) : undefined;
++				return { path: uri.fsPath, ...parseOpenEditors(editors) };
++			})),
++			skippedWindows: [...skippedWindows]
++		};
++	}
++
++	private async findWorkspaceStorages(home: string, folders: ReadonlyMap<string, URI>): Promise<Map<string, string>> {
++		const newest = new Map<string, { path: string; mtime: number }>();
++		if (folders.size) {
++			await Promise.all((await readDirectory(home)).map(async name => {
++				const folder = parseJson<{ folder?: string }>(await readText(join(home, name, 'workspace.json')))?.folder;
++				const key = folder && URI.parse(folder).toString();
++				if (!key || !folders.has(key)) {
++					return;
++				}
++				const path = join(home, name, 'state.vscdb');
++				const mtime = await fs.stat(path).then(stat => stat.mtimeMs, () => 0);
++				if (mtime > (newest.get(key)?.mtime ?? 0)) {
++					newest.set(key, { path, mtime });
++				}
++			}));
++		}
++		return new Map([...newest].map(([key, { path }]) => [key, path]));
++	}
++
++	private async readStorage(path: string, keys?: readonly string[]): Promise<Map<string, string>> {
++		if (!await exists(path)) {
++			return new Map();
++		}
++		try {
++			const { default: sqlite3 } = await import('@vscode/sqlite3');
++			return await new Promise((resolve, reject) => {
++				const database = new sqlite3.Database(path, sqlite3.OPEN_READONLY, error => {
++					if (error) {
++						return reject(error);
++					}
++					database.configure('busyTimeout', 2000);
++					const filter = keys ? ` WHERE key IN (${keys.map(() => '?').join(',')})` : '';
++					database.all(`SELECT key, value FROM ItemTable${filter}`, keys ?? [], (error: Error | null, rows: { key: string; value: string | Uint8Array | null }[]) => {
++						database.close();
++						if (error) {
++							reject(error);
++						} else {
++							resolve(new Map(rows.flatMap(({ key, value }) => value === null ? [] : [[key, value.toString()]])));
++						}
++					});
++				});
++			});
++		} catch (error) {
++			this.logService.warn(`Could not read ${path} for the import`, error);
++			return new Map();
++		}
++	}
++}
++
++function parseJson<T>(text: string | undefined): T | undefined {
++	try {
++		return text ? JSON.parse(text) : undefined;
++	} catch {
++		return undefined;
++	}
++}
++
++function readText(path: string): Promise<string | undefined> {
++	return fs.readFile(path, 'utf8').catch(() => undefined);
++}
++
++function readDirectory(path: string): Promise<string[]> {
++	return fs.readdir(path).catch(() => []);
++}
++
++function isDirectory(path: string): Promise<boolean> {
++	return fs.stat(path).then(stat => stat.isDirectory(), () => false);
++}
++
++function exists(path: string): Promise<boolean> {
++	return fs.access(path).then(() => true, () => false);
++}
+diff --git a/src/vs/platform/editorImport/test/common/editorImport.test.ts b/src/vs/platform/editorImport/test/common/editorImport.test.ts
+new file mode 100644
+index 0000000..e5c59cd
+--- /dev/null
++++ b/src/vs/platform/editorImport/test/common/editorImport.test.ts
+@@ -0,0 +1,76 @@
++/*---------------------------------------------------------------------------------------------
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
++import { isImportableExtension, isLayoutStorageKey, mergeKeybindings, mergeSettings, parseImportedKeybindings, parseImportedSettings, parseOpenEditors } from '../../common/editorImport.js';
++
++suite('Editor import', () => {
++
++	ensureNoDisposablesAreLeakedInTestSuite();
++
++	const formatting = { insertSpaces: true, tabSize: 4, eol: '\n' };
++
++	test('settings of missing features are left out, also in language blocks', () => {
++		const settings = parseImportedSettings(`{
++			// comment
++			"editor.fontSize": 17,
++			"telemetry.telemetryLevel": "all",
++			"github.copilot.enable": true,
++			"[python]": { "editor.tabSize": 2, "chat.x": 1 },
++		}`);
++		assert.deepStrictEqual([...settings], [['editor.fontSize', 17], ['[python]', { 'editor.tabSize': 2 }]]);
++		assert.strictEqual(parseImportedSettings('{ "a": ').size, 0);
++		assert.strictEqual(parseImportedSettings(undefined).size, 0);
++	});
++
++	test('merging settings keeps comments and other settings', () => {
++		const text = mergeSettings('{\n    // mine\n    "a": 1,\n    "b": 2\n}', new Map<string, unknown>([['b', 3], ['c', [4]]]), formatting);
++		assert.ok(text.includes('// mine'));
++		assert.deepStrictEqual([...parseImportedSettings(text)], [['a', 1], ['b', 3], ['c', [4]]]);
++		assert.deepStrictEqual([...parseImportedSettings(mergeSettings('', new Map([['a', 1]]), formatting))], [['a', 1]]);
++		assert.throws(() => mergeSettings('{ "a": ', new Map([['b', 1]]), formatting));
++	});
++
++	test('keybindings are added once', () => {
++		const imported = parseImportedKeybindings('[{ "key": "cmd+1", "command": "a" }, { "key": "cmd+2", "command": "b" }, { "key": "cmd+i", "command": "-inlineChat.start" }]');
++		assert.strictEqual(imported.length, 2);
++		const first = mergeKeybindings('[\n    { "key": "cmd+1", "command": "a" }\n]', imported, formatting);
++		assert.strictEqual(first.added, 1);
++		assert.deepStrictEqual(parseImportedKeybindings(first.text), imported);
++		assert.deepStrictEqual(mergeKeybindings(first.text, imported, formatting), { text: first.text, added: 0 });
++		for (const empty of ['', '[]', '// Place your key bindings in this file\n[\n]', '// only a comment']) {
++			assert.deepStrictEqual(parseImportedKeybindings(mergeKeybindings(empty, imported, formatting).text), imported, empty);
++		}
++	});
++
++	test('layout does not bring trust decisions or sign-ins', () => {
++		assert.deepStrictEqual(['views.customizations', 'workbench.view.explorer.state.hidden', 'extensions.trustedPublishers', 'content.trust.model.key', 'chat.view.hidden'].filter(isLayoutStorageKey),
++			['views.customizations', 'workbench.view.explorer.state.hidden']);
++		assert.strictEqual(isImportableExtension('GitHub.copilot-chat'), false);
++		assert.strictEqual(isImportableExtension('GitHub.remotehub'), true);
++	});
++
++	test('open editors are read from all groups', () => {
++		const file = (path: string) => ({ id: 'workbench.editors.files.fileEditorInput', value: JSON.stringify({ resourceJSON: { $mid: 1, scheme: 'file', path } }) });
++		const state = {
++			'editorpart.state': {
++				activeGroup: 1,
++				serializedGrid: {
++					root: {
++						type: 'branch', data: [
++							{ type: 'leaf', data: { id: 0, editors: [file('/p/a b.ts'), { id: 'workbench.editors.webviewInput', value: '{}' }], mru: [1, 0] } },
++							{ type: 'branch', data: [{ type: 'leaf', data: { id: 1, editors: [file('/p/a b.ts'), file('/p/c.ts'), { id: 'workbench.editorinputs.browser', value: '{"id":"1","url":"http://localhost:3000/x?y=1"}' }, { id: 'workbench.editorinputs.browser', value: '{"url":"javascript:1"}' }, { id: 'broken', value: '{' }], mru: [1, 0] } }] }
++						]
++					}
++				}
++			}
++		};
++		assert.deepStrictEqual(parseOpenEditors(JSON.stringify(state)), { resources: ['file:///p/a%20b.ts', 'file:///p/c.ts', 'http://localhost:3000/x?y=1'], active: 'file:///p/c.ts' });
++		state['editorpart.state'].activeGroup = 7;
++		assert.strictEqual(parseOpenEditors(JSON.stringify(state)).active, 'file:///p/a%20b.ts');
++		assert.deepStrictEqual(parseOpenEditors('not json'), { resources: [], active: undefined });
++		assert.deepStrictEqual(parseOpenEditors(undefined), { resources: [], active: undefined });
++	});
++});
+diff --git a/src/vs/platform/native/common/native.ts b/src/vs/platform/native/common/native.ts
+index c06b2e4..3cb4062 100644
+--- a/src/vs/platform/native/common/native.ts
++++ b/src/vs/platform/native/common/native.ts
+@@ -10,6 +10,7 @@ import { MessageBoxOptions, MessageBoxReturnValue, OpenDevToolsOptions, OpenDial
+ import { ISerializableCommandAction } from '../../action/common/action.js';
+ import { AgentHostEditorUpdate, IAgentHostEditorState, IAgentsWindowInvitation } from '../../chat/common/agentsWindowInvitation.js';
+ import { INativeOpenDialogOptions } from '../../dialogs/common/dialogs.js';
++import { IEditorImportData, IEditorImportSource } from '../../editorImport/common/editorImport.js';
+ import { createDecorator } from '../../instantiation/common/instantiation.js';
+ import { IV8Profile } from '../../profiling/common/profiling.js';
+ import { AuthInfo, Credentials } from '../../request/common/request.js';
+@@ -309,6 +310,13 @@ export interface ICommonNativeHostService {
+ 	notifyProjectIdle(): Promise<void>;
+ 	addProjectWindow(): Promise<void>;
+ 	selectProjectWindow(folder: string | undefined): Promise<void>;
++	/** Adds folders to the Projects list without opening them. Returns how many were not listed yet. */
++	addProjectFolders(folders: readonly string[]): Promise<number>;
++
++	getEditorImportSources(): Promise<IEditorImportSource[]>;
++	readEditorImport(sourceId: string): Promise<IEditorImportData>;
++	/** True for the one window that should offer the import in this session. */
++	claimEditorImportOffer(): Promise<boolean>;
+ 
+ 	openWindow(options?: IOpenEmptyWindowOptions): Promise<void>;
+ 	openWindow(toOpen: IWindowOpenable[], options?: IOpenWindowOptions): Promise<void>;
+diff --git a/src/vs/platform/native/electron-main/nativeHostMainService.ts b/src/vs/platform/native/electron-main/nativeHostMainService.ts
+index a7e859d..8730192 100644
+--- a/src/vs/platform/native/electron-main/nativeHostMainService.ts
++++ b/src/vs/platform/native/electron-main/nativeHostMainService.ts
+@@ -23,6 +23,8 @@ import { localize } from '../../../nls.js';
+ import { ISerializableCommandAction } from '../../action/common/action.js';
+ import { INativeOpenDialogOptions } from '../../dialogs/common/dialogs.js';
+ import { IDialogMainService } from '../../dialogs/electron-main/dialogMainService.js';
++import { IEditorImportData, IEditorImportSource } from '../../editorImport/common/editorImport.js';
++import { EditorImportReader } from '../../editorImport/node/editorImportReader.js';
+ import { IEnvironmentMainService } from '../../environment/electron-main/environmentMainService.js';
+ import { createDecorator, IInstantiationService } from '../../instantiation/common/instantiation.js';
+ import { ILifecycleMainService, IRelaunchOptions } from '../../lifecycle/electron-main/lifecycleMainService.js';
+@@ -361,6 +363,33 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
+ 		}
+ 	}
+ 
++	async addProjectFolders(windowId: number | undefined, folders: readonly string[]): Promise<number> {
++		return windowId === undefined ? 0 : this.windowsMainService.addProjectFolders(windowId, folders);
++	}
++
++	@memoize
++	private get editorImportReader(): EditorImportReader {
++		return new EditorImportReader(this.environmentMainService.userHome.fsPath, this.environmentMainService.userDataPath, this.logService);
++	}
++
++	getEditorImportSources(): Promise<IEditorImportSource[]> {
++		return this.editorImportReader.getSources();
++	}
++
++	readEditorImport(_windowId: number | undefined, sourceId: string): Promise<IEditorImportData> {
++		return this.editorImportReader.read(sourceId);
++	}
++
++	private editorImportOffered = false;
++
++	async claimEditorImportOffer(windowId: number | undefined): Promise<boolean> {
++		if (this.editorImportOffered || windowId === undefined || !this.windowsMainService.isSelectedProjectWorkbench(windowId)) {
++			return false;
++		}
++		this.editorImportOffered = true;
++		return true;
++	}
++
+ 	openWindow(windowId: number | undefined, options?: IOpenEmptyWindowOptions): Promise<void>;
+ 	openWindow(windowId: number | undefined, toOpen: IWindowOpenable[], options?: IOpenWindowOptions): Promise<void>;
+ 	openWindow(windowId: number | undefined, arg1?: IOpenEmptyWindowOptions | IWindowOpenable[], arg2?: IOpenWindowOptions): Promise<void> {
+diff --git a/src/vs/platform/windows/electron-main/windows.ts b/src/vs/platform/windows/electron-main/windows.ts
+index 2720b7e..b84576f 100644
+--- a/src/vs/platform/windows/electron-main/windows.ts
++++ b/src/vs/platform/windows/electron-main/windows.ts
+@@ -43,6 +43,8 @@ export interface IWindowsMainService {
+ 	getProjectWindows(windowId: number): IProjectWindows | undefined;
+ 	notifyProjectIdle(windowId: number): void;
+ 	selectProjectWindow(windowId: number, folder: string | undefined): Promise<void>;
++	addProjectFolders(windowId: number, folders: readonly string[]): number;
++	isSelectedProjectWorkbench(windowId: number): boolean;
+ 	notifyProjectSelection(previous: ICodeWindow, current: ICodeWindow): void;
+ 	getActiveWorkbench(window: electron.BrowserWindow): ICodeWindow | undefined;
+ 	getProjectWorkbenches(host: ICodeWindow): ICodeWindow[];
+diff --git a/src/vs/platform/windows/electron-main/windowsMainService.ts b/src/vs/platform/windows/electron-main/windowsMainService.ts
+index 096bde6..2e0c8c5 100644
+--- a/src/vs/platform/windows/electron-main/windowsMainService.ts
++++ b/src/vs/platform/windows/electron-main/windowsMainService.ts
+@@ -1625,6 +1625,31 @@ export class WindowsMainService extends Disposable implements IWindowsMainServic
+ 		await this.selectProject(host, URI.file(folder), false);
+ 	}
+ 
++	addProjectFolders(windowId: number, folders: readonly string[]): number {
++		const host = this.getProjectHost(windowId);
++		if (!host?.backupPath) {
++			return 0;
++		}
++		const saved = this.getProjectFolders(host);
++		const added: string[] = [];
++		for (const folder of folders) {
++			const uri = URI.file(folder);
++			if (!this.isWindowOnProjectFolder(host, uri) && ![...saved, ...added].some(other => extUriBiasedIgnorePathCase.isEqual(URI.file(other), uri))) {
++				added.push(uri.fsPath);
++			}
++		}
++		if (added.length) {
++			this.stateService.setItem(this.getProjectStateKey(host), [...saved, ...added]);
++			this.notifyProjectWindowsChanged(host);
++		}
++		return added.length;
++	}
++
++	isSelectedProjectWorkbench(windowId: number): boolean {
++		const host = this.getProjectHost(windowId);
++		return !!host && host.selectedWorkbench.id === windowId && !this.projectSelections.has(host);
++	}
++
+ 	private async selectProject(host: CodeWindow, uri: URI, restoring: boolean): Promise<void> {
+ 		const selection = {};
+ 		this.projectSelections.set(host, selection);
+diff --git a/src/vs/workbench/contrib/editorImport/electron-browser/editorImport.contribution.ts b/src/vs/workbench/contrib/editorImport/electron-browser/editorImport.contribution.ts
+new file mode 100644
+index 0000000..91d39b4
+--- /dev/null
++++ b/src/vs/workbench/contrib/editorImport/electron-browser/editorImport.contribution.ts
+@@ -0,0 +1,140 @@
++/*---------------------------------------------------------------------------------------------
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { Disposable } from '../../../../base/common/lifecycle.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { URI } from '../../../../base/common/uri.js';
++import { localize, localize2 } from '../../../../nls.js';
++import { Categories } from '../../../../platform/action/common/actionCommonCategories.js';
++import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
++import { ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IEditorImportEditors } from '../../../../platform/editorImport/common/editorImport.js';
++import { IFileService } from '../../../../platform/files/common/files.js';
++import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
++import { ILogService } from '../../../../platform/log/common/log.js';
++import { INativeHostService } from '../../../../platform/native/common/native.js';
++import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
++import { IProductService } from '../../../../platform/product/common/productService.js';
++import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
++import { IWorkspaceContextService, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
++import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { INativeWorkbenchEnvironmentService } from '../../../services/environment/electron-browser/environmentService.js';
++import { EditorImporter, importDoneKey, pendingEditorsKey } from './editorImporter.js';
++
++const importCommandId = 'workbench.action.importFromEditor';
++
++registerAction2(class extends Action2 {
++	constructor() {
++		super({
++			id: importCommandId,
++			title: localize2('importFromEditor', "Import from VS Code..."),
++			category: Categories.Preferences,
++			f1: true,
++			menu: { id: MenuId.MenubarPreferencesMenu, group: '6_import', order: 1 }
++		});
++	}
++
++	run(accessor: ServicesAccessor): Promise<void> {
++		return accessor.get(IInstantiationService).createInstance(EditorImporter).run();
++	}
++});
++
++/** Offers the import on startup until it was used or declined for good. */
++class EditorImportOffer extends Disposable implements IWorkbenchContribution {
++	static readonly ID = 'workbench.contrib.editorImportOffer';
++
++	constructor(
++		@ICommandService private readonly commandService: ICommandService,
++		@INativeHostService private readonly nativeHostService: INativeHostService,
++		@INativeWorkbenchEnvironmentService private readonly environmentService: INativeWorkbenchEnvironmentService,
++		@INotificationService private readonly notificationService: INotificationService,
++		@IProductService private readonly productService: IProductService,
++		@IStorageService private readonly storageService: IStorageService,
++	) {
++		super();
++		this.offer().catch(onUnexpectedError);
++	}
++
++	private async offer(): Promise<void> {
++		const isDone = () => this.storageService.getBoolean(importDoneKey, StorageScope.APPLICATION, false);
++		if (isDone() || this.environmentService.skipWelcome || this.environmentService.enableSmokeTestDriver || this.environmentService.isExtensionDevelopment) {
++			return;
++		}
++		const sources = await this.nativeHostService.getEditorImportSources();
++		if (!sources.length || this._store.isDisposed || !await this.nativeHostService.claimEditorImportOffer()) {
++			return;
++		}
++		const handle = this.notificationService.prompt(
++			Severity.Info,
++			localize('offerImport', "Import your open folders, settings, keyboard shortcuts and extensions from {0} into {1}?", sources.map(({ name }) => name).join(', '), this.productService.nameLong),
++			[
++				{ label: localize('import', "Import..."), run: () => this.commandService.executeCommand(importCommandId) },
++				{ label: localize('notNow', "Not Now"), run: () => { } },
++				{ label: localize('neverAsk', "Don't Ask Again"), run: () => this.storageService.store(importDoneKey, true, StorageScope.APPLICATION, StorageTarget.MACHINE) }
++			],
++			{ sticky: true }
++		);
++		// Imported through the command instead
++		this._register(this.storageService.onDidChangeValue(StorageScope.APPLICATION, importDoneKey, this._store)(() => {
++			if (isDone()) {
++				handle.close();
++			}
++		}));
++	}
++}
++
++/** Opens the files and web pages an imported project had open, the first time the project loads. */
++class ImportedEditorsOpener extends Disposable implements IWorkbenchContribution {
++	static readonly ID = 'workbench.contrib.importedEditorsOpener';
++
++	constructor(
++		@ICommandService private readonly commandService: ICommandService,
++		@IEditorService private readonly editorService: IEditorService,
++		@IFileService private readonly fileService: IFileService,
++		@ILogService private readonly logService: ILogService,
++		@IStorageService private readonly storageService: IStorageService,
++		@IWorkspaceContextService contextService: IWorkspaceContextService,
++	) {
++		super();
++		if (contextService.getWorkbenchState() !== WorkbenchState.FOLDER) {
++			return;
++		}
++		const key = pendingEditorsKey(contextService.getWorkspace().folders[0].uri);
++		const open = () => this.open(key).catch(onUnexpectedError);
++		this._register(storageService.onDidChangeValue(StorageScope.APPLICATION, key, this._store)(open));
++		open();
++	}
++
++	private async open(key: string): Promise<void> {
++		const pending = this.storageService.getObject<IEditorImportEditors>(key, StorageScope.APPLICATION);
++		if (!pending) {
++			return;
++		}
++		this.storageService.remove(key, StorageScope.APPLICATION);
++
++		const files: URI[] = [];
++		for (const resource of pending.resources.map(resource => URI.parse(resource))) {
++			if (resource.scheme !== 'file') {
++				try {
++					await this.commandService.executeCommand('workbench.action.browser.open', { url: resource.toString(true) });
++				} catch (error) {
++					this.logService.warn('Could not open an imported web page', error);
++				}
++			} else if (await this.fileService.exists(resource)) {
++				files.push(resource);
++			}
++		}
++		if (files.length) {
++			await this.editorService.openEditors(files.map(resource => ({ resource, options: { pinned: true, preserveFocus: true } })));
++			const active = files.find(resource => resource.toString() === pending.active);
++			if (active) {
++				await this.editorService.openEditor({ resource: active, options: { pinned: true, preserveFocus: true } });
++			}
++		}
++	}
++}
++
++registerWorkbenchContribution2(EditorImportOffer.ID, EditorImportOffer, WorkbenchPhase.Eventually);
++registerWorkbenchContribution2(ImportedEditorsOpener.ID, ImportedEditorsOpener, WorkbenchPhase.AfterRestored);
+diff --git a/src/vs/workbench/contrib/editorImport/electron-browser/editorImporter.ts b/src/vs/workbench/contrib/editorImport/electron-browser/editorImporter.ts
+new file mode 100644
+index 0000000..34ae057
+--- /dev/null
++++ b/src/vs/workbench/contrib/editorImport/electron-browser/editorImporter.ts
+@@ -0,0 +1,371 @@
++/*---------------------------------------------------------------------------------------------
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { Limiter } from '../../../../base/common/async.js';
++import { VSBuffer } from '../../../../base/common/buffer.js';
++import { CancellationToken } from '../../../../base/common/cancellation.js';
++import { getErrorMessage, isCancellationError } from '../../../../base/common/errors.js';
++import { applyEdits, removeProperty } from '../../../../base/common/jsonEdit.js';
++import { FormattingOptions } from '../../../../base/common/jsonFormatter.js';
++import { Schemas } from '../../../../base/common/network.js';
++import { OS, OperatingSystem } from '../../../../base/common/platform.js';
++import { basename, joinPath } from '../../../../base/common/resources.js';
++import { URI } from '../../../../base/common/uri.js';
++import Severity from '../../../../base/common/severity.js';
++import { localize } from '../../../../nls.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IEditorImportData, IEditorImportExtension, IEditorImportFolder, IEditorImportSource, mergeKeybindings, mergeSettings, parseImportedKeybindings, parseImportedSettings } from '../../../../platform/editorImport/common/editorImport.js';
++import { EXTENSION_INSTALL_SKIP_PUBLISHER_TRUST_CONTEXT, EXTENSION_INSTALL_SKIP_WALKTHROUGH_CONTEXT, IExtensionGalleryService, IGalleryExtension, IGlobalExtensionEnablementService, InstallExtensionInfo } from '../../../../platform/extensionManagement/common/extensionManagement.js';
++import { areSameExtensions } from '../../../../platform/extensionManagement/common/extensionManagementUtil.js';
++import { IExtensionManifest } from '../../../../platform/extensions/common/extensions.js';
++import { FileOperationResult, IFileService, toFileOperationResult } from '../../../../platform/files/common/files.js';
++import { ILogService } from '../../../../platform/log/common/log.js';
++import { INativeHostService } from '../../../../platform/native/common/native.js';
++import { IProgress, IProgressService, IProgressStep, ProgressLocation } from '../../../../platform/progress/common/progress.js';
++import { IQuickInputService, IQuickPickItem, IQuickPickSeparator } from '../../../../platform/quickinput/common/quickInput.js';
++import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
++import { IWorkspacesService, restoreRecentlyOpened } from '../../../../platform/workspaces/common/workspaces.js';
++import { INativeWorkbenchEnvironmentService } from '../../../services/environment/electron-browser/environmentService.js';
++import { IWorkbenchExtensionManagementService } from '../../../services/extensionManagement/common/extensionManagement.js';
++import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
++import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
++
++/** Application storage: the import ran, or the user does not want to be asked again. */
++export const importDoneKey = 'editorImport.done';
++
++/** Application storage: the editors to open when the project of this folder loads for the first time. */
++export function pendingEditorsKey(folder: URI): string {
++	return `editorImport.editors:${folder.toString()}`;
++}
++
++type Part = 'settings' | 'keybindings' | 'snippets' | 'extensions' | 'layout' | 'recentlyOpened';
++
++interface IImportPick extends IQuickPickItem {
++	readonly part?: Part;
++	readonly folder?: IEditorImportFolder;
++}
++
++const formatting: FormattingOptions = { insertSpaces: true, tabSize: 4, eol: OS === OperatingSystem.Windows ? '\r\n' : '\n' };
++
++export class EditorImporter {
++
++	constructor(
++		@IDialogService private readonly dialogService: IDialogService,
++		@INativeWorkbenchEnvironmentService private readonly environmentService: INativeWorkbenchEnvironmentService,
++		@IExtensionGalleryService private readonly extensionGalleryService: IExtensionGalleryService,
++		@IWorkbenchExtensionManagementService private readonly extensionManagementService: IWorkbenchExtensionManagementService,
++		@IFileService private readonly fileService: IFileService,
++		@IGlobalExtensionEnablementService private readonly globalExtensionEnablementService: IGlobalExtensionEnablementService,
++		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
++		@ILogService private readonly logService: ILogService,
++		@INativeHostService private readonly nativeHostService: INativeHostService,
++		@IProgressService private readonly progressService: IProgressService,
++		@IQuickInputService private readonly quickInputService: IQuickInputService,
++		@IStorageService private readonly storageService: IStorageService,
++		@IUserDataProfileService private readonly userDataProfileService: IUserDataProfileService,
++		@IWorkspacesService private readonly workspacesService: IWorkspacesService,
++	) { }
++
++	async run(): Promise<void> {
++		const source = await this.pickSource();
++		if (!source) {
++			return;
++		}
++		const data = await this.nativeHostService.readEditorImport(source.id);
++		const picks = await this.pickContents(source, data);
++		if (!picks?.length) {
++			return;
++		}
++		const report = await this.progressService.withProgress(
++			{ location: ProgressLocation.Notification, title: localize('importing', "Importing from {0}", source.name) },
++			progress => this.import(data, picks, progress));
++		this.storageService.store(importDoneKey, true, StorageScope.APPLICATION, StorageTarget.MACHINE);
++		if (picks.some(({ folder }) => folder)) {
++			this.layoutService.setPartHidden(false, Parts.SIDEBAR_PART); // has the Projects list
++		}
++		await this.dialogService.prompt({
++			type: Severity.Info,
++			message: localize('imported', "Import from {0} finished", source.name),
++			detail: report.join('\n'),
++			custom: true
++		});
++	}
++
++	private async pickSource(): Promise<IEditorImportSource | undefined> {
++		const sources = await this.nativeHostService.getEditorImportSources();
++		if (sources.length < 2) {
++			if (!sources.length) {
++				await this.dialogService.info(localize('noSource', "No VS Code or Cursor data was found on this computer."));
++			}
++			return sources[0];
++		}
++		const picked = await this.quickInputService.pick(sources.map(source => ({ label: source.name, source })), { placeHolder: localize('pickSource', "Select the editor to import from") });
++		return picked?.source;
++	}
++
++	private async pickContents(source: IEditorImportSource, data: IEditorImportData): Promise<readonly IImportPick[] | undefined> {
++		const count = (part: Part, label: string, count: number): IImportPick[] => count ? [{ part, label, description: String(count), picked: true }] : [];
++		const recents = this.getRecentlyOpened(data);
++		const parts = [
++			...count('settings', localize('settings', "Settings"), parseImportedSettings(data.settings).size),
++			...count('keybindings', localize('keybindings', "Keyboard Shortcuts"), parseImportedKeybindings(data.keybindings).length),
++			...count('snippets', localize('snippets', "Snippets"), data.snippets.length),
++			...count('extensions', localize('extensions', "Extensions"), data.extensions.length),
++			...count('layout', localize('layout', "View Layout"), Object.keys(data.layout).length),
++			...count('recentlyOpened', localize('recentlyOpened', "Recently Opened"), recents.length),
++		];
++		const folders = data.folders.map((folder): IImportPick => ({
++			folder,
++			label: basename(URI.file(folder.path)),
++			description: folder.path,
++			detail: folder.resources.length === 1 ? localize('oneEditor', "1 open editor") : folder.resources.length ? localize('editors', "{0} open editors", folder.resources.length) : undefined,
++			picked: true
++		}));
++		if (!parts.length && !folders.length) {
++			await this.dialogService.info(localize('nothing', "{0} has nothing to import.", source.name));
++			return undefined;
++		}
++		const items: (IImportPick | IQuickPickSeparator)[] = [];
++		if (folders.length) {
++			items.push({ type: 'separator', label: localize('openFolders', "open folders, added as projects") }, ...folders);
++		}
++		if (parts.length) {
++			items.push({ type: 'separator', label: localize('setup', "setup") }, ...parts);
++		}
++		return this.quickInputService.pick(items, {
++			canPickMany: true,
++			ignoreFocusLost: true,
++			title: localize('importFrom', "Import from {0}", source.name),
++			placeHolder: localize('pickContents', "Select what to import")
++		});
++	}
++
++	/** Each part stands alone: one that fails is reported and the others are still imported. */
++	private async import(data: IEditorImportData, picks: readonly IImportPick[], progress: IProgress<IProgressStep>): Promise<string[]> {
++		const report: string[] = [];
++		const profile = this.userDataProfileService.currentProfile;
++		const parts = new Set(picks.map(({ part }) => part));
++		const attempt = async (name: string, action: () => Promise<string | undefined>) => {
++			try {
++				const line = await action();
++				if (line) {
++					report.push(line);
++				}
++			} catch (error) {
++				this.logService.error(`Import of ${name} failed`, error);
++				report.push(localize('partFailed', "{0} not imported: {1}", name, getErrorMessage(error)));
++			}
++		};
++
++		const folders = picks.flatMap(({ folder }) => folder ?? []);
++		if (folders.length) {
++			await attempt(localize('projects', "Projects"), async () => {
++				const added = await this.nativeHostService.addProjectFolders(folders.map(({ path }) => path));
++				for (const { path, resources, active } of folders) {
++					if (resources.length) {
++						this.storageService.store(pendingEditorsKey(URI.file(path)), { resources, active }, StorageScope.APPLICATION, StorageTarget.MACHINE);
++					}
++				}
++				return added === folders.length
++					? localize('projectsAdded', "Projects added: {0}", added)
++					: localize('projectsAddedSome', "Projects added: {0} ({1} already there)", added, folders.length - added);
++			});
++		}
++		if (data.skippedWindows.length) {
++			report.push(localize('windowsSkipped', "Open windows that cannot be a project: {0}", data.skippedWindows.join(', ')));
++		}
++		if (parts.has('settings')) {
++			await attempt(localize('settings', "Settings"), async () => {
++				const imported = parseImportedSettings(data.settings);
++				await this.updateUserFile(profile.settingsResource, text => mergeSettings(text, imported, formatting));
++				return localize('settingsImported', "Settings: {0}", imported.size);
++			});
++		}
++		if (parts.has('keybindings')) {
++			await attempt(localize('keybindings', "Keyboard Shortcuts"), async () => {
++				let added = 0;
++				await this.updateUserFile(profile.keybindingsResource, text => {
++					const merged = mergeKeybindings(text, parseImportedKeybindings(data.keybindings), formatting);
++					added = merged.added;
++					return merged.text;
++				});
++				return localize('keybindingsImported', "Keyboard shortcuts: {0}", added);
++			});
++		}
++		if (parts.has('snippets')) {
++			await attempt(localize('snippets', "Snippets"), async () => {
++				let copied = 0;
++				for (const { name, content } of data.snippets) {
++					const target = joinPath(profile.snippetsHome, name);
++					if (!await this.fileService.exists(target)) {
++						await this.fileService.writeFile(target, VSBuffer.fromString(content));
++						copied++;
++					}
++				}
++				return localize('snippetsImported', "Snippet files: {0}", copied);
++			});
++		}
++		if (parts.has('layout')) {
++			this.storageService.storeAll(Object.entries(data.layout).map(([key, value]) => ({ key, value, scope: StorageScope.PROFILE, target: StorageTarget.USER })), true);
++			report.push(localize('layoutImported', "View layout"));
++		}
++		if (parts.has('recentlyOpened')) {
++			await attempt(localize('recentlyOpened', "Recently Opened"), async () => {
++				const recents = this.getRecentlyOpened(data);
++				await this.workspacesService.addRecentlyOpened(recents);
++				return localize('recentsImported', "Recently opened: {0}", recents.length);
++			});
++		}
++		if (parts.has('extensions')) {
++			await attempt(localize('extensions', "Extensions"), async () => {
++				const { installed, failed } = await this.installExtensions(data.extensions, progress);
++				report.push(localize('extensionsImported', "Extensions installed: {0}", installed));
++				return failed.length ? `\n${localize('extensionsFailed', "Extensions not installed:")}\n${failed.join('\n')}` : undefined;
++			});
++		}
++		return report;
++	}
++
++	private getRecentlyOpened(data: IEditorImportData) {
++		let stored: Parameters<typeof restoreRecentlyOpened>[0];
++		try {
++			stored = data.recentlyOpened ? JSON.parse(data.recentlyOpened) : undefined;
++		} catch {
++			return [];
++		}
++		const { workspaces, files } = restoreRecentlyOpened(stored, this.logService);
++		return [
++			...workspaces.filter(recent => !recent.remoteAuthority && (URI.isUri((recent as { folderUri?: URI }).folderUri)
++				? (recent as { folderUri: URI }).folderUri.scheme === Schemas.file
++				: (recent as { workspace: { configPath: URI } }).workspace.configPath.scheme === Schemas.file)),
++			...files.filter(recent => !recent.remoteAuthority && recent.fileUri.scheme === Schemas.file)
++		];
++	}
++
++	/** Keeps a copy of the file it changes next to it. */
++	private async updateUserFile(resource: URI, update: (text: string) => string): Promise<void> {
++		let current = '';
++		try {
++			current = (await this.fileService.readFile(resource)).value.toString();
++		} catch (error) {
++			if (toFileOperationResult(error) !== FileOperationResult.FILE_NOT_FOUND) {
++				throw error;
++			}
++		}
++		const updated = update(current);
++		if (updated === current) {
++			return;
++		}
++		if (current.trim()) {
++			const stamp = new Date().toISOString().replace(/[:.]/g, '-');
++			await this.fileService.copy(resource, resource.with({ path: `${resource.path}.before-import-${stamp}` }));
++		}
++		await this.fileService.writeFile(resource, VSBuffer.fromString(updated));
++	}
++
++	private async installExtensions(extensions: readonly IEditorImportExtension[], progress: IProgress<IProgressStep>): Promise<{ installed: number; failed: string[] }> {
++		const present = await this.extensionManagementService.getInstalled();
++		const missing = extensions.filter(({ id }) => !present.some(({ identifier }) => areSameExtensions(identifier, { id })));
++		for (const { id } of missing.filter(({ disabled }) => disabled)) {
++			await this.globalExtensionEnablementService.disableExtension({ id });
++		}
++
++		const failed: string[] = [];
++		const fail = (id: string, reason: string) => failed.push(`${id}: ${reason}`);
++		const gallery = missing.length ? await this.extensionGalleryService.getExtensions(missing.map(({ id }) => ({ id })), CancellationToken.None) : [];
++		const fromGallery: IGalleryExtension[] = [];
++		const toCopy: IEditorImportExtension[] = [];
++		for (const extension of missing) {
++			const found = gallery.find(({ identifier }) => areSameExtensions(identifier, extension));
++			if (found && await this.extensionManagementService.canInstall(found) === true) {
++				fromGallery.push(found);
++			} else {
++				toCopy.push(extension);
++			}
++		}
++
++		const options = {
++			isMachineScoped: false,
++			donotIncludePackAndDependencies: true, // the list has them already
++			context: { [EXTENSION_INSTALL_SKIP_WALKTHROUGH_CONTEXT]: true, [EXTENSION_INSTALL_SKIP_PUBLISHER_TRUST_CONTEXT]: true }
++		};
++		const trusted = await this.requestTrust(fromGallery.map((extension): InstallExtensionInfo => ({ extension, options })), fail);
++		const increment = 100 / Math.max(1, trusted.length + toCopy.length);
++		let installed = 0;
++		const limiter = new Limiter<void>(4);
++		try {
++			await Promise.all(trusted.map(extension => limiter.queue(async () => {
++				try {
++					progress.report({ message: extension.displayName || extension.identifier.id });
++					await this.extensionManagementService.installFromGallery(extension, options);
++					installed++;
++				} catch (error) {
++					fail(extension.identifier.id, getErrorMessage(error));
++				}
++				progress.report({ increment });
++			})));
++		} finally {
++			limiter.dispose();
++		}
++		for (const extension of toCopy) {
++			try {
++				progress.report({ message: extension.id });
++				const reason = await this.copyExtension(extension);
++				if (reason) {
++					fail(extension.id, reason);
++				} else {
++					installed++;
++				}
++			} catch (error) {
++				fail(extension.id, getErrorMessage(error));
++			}
++			progress.report({ increment });
++		}
++		return { installed, failed: failed.sort() };
++	}
++
++	/** Asks once for all publishers. Returns the extensions whose publisher is trusted. */
++	private async requestTrust(extensions: InstallExtensionInfo[], fail: (id: string, reason: string) => void): Promise<IGalleryExtension[]> {
++		let reason = localize('notTrusted', "the publisher was not trusted");
++		try {
++			if (extensions.length) {
++				await this.extensionManagementService.requestPublisherTrust(extensions);
++			}
++		} catch (error) {
++			if (!isCancellationError(error)) {
++				reason = getErrorMessage(error);
++			}
++		}
++		return extensions.map(({ extension }) => extension).filter(extension => {
++			const trusted = extension.private || this.extensionManagementService.isPublisherTrusted(extension);
++			if (!trusted) {
++				fail(extension.identifier.id, reason);
++			}
++			return trusted;
++		});
++	}
++
++	/** Copies an extension the gallery does not have out of the other editor. Returns why it could not be used. */
++	private async copyExtension({ id, path }: IEditorImportExtension): Promise<string | undefined> {
++		if (/^(ms-|microsoft\.|github\.)/i.test(id)) {
++			return localize('microsoftOnly', "not on Open VSX, and Microsoft limits its extensions to its own products");
++		}
++		const source = path ? URI.file(path) : undefined;
++		if (!source || !await this.fileService.exists(source)) {
++			return localize('notFound', "not on Open VSX");
++		}
++		const manifestText = (await this.fileService.readFile(joinPath(source, 'package.json'))).value.toString();
++		const manifest: IExtensionManifest = JSON.parse(manifestText);
++		const present = await this.extensionManagementService.getInstalled();
++		const dependency = manifest.extensionDependencies?.find(id => !present.some(({ identifier }) => areSameExtensions(identifier, { id })));
++		if (dependency) {
++			return localize('missingDependency', "needs {0}, which is not installed", dependency);
++		}
++		const target = joinPath(URI.file(this.environmentService.extensionsPath), basename(source));
++		await this.fileService.copy(source, target, true);
++		await this.fileService.writeFile(joinPath(target, 'package.json'), VSBuffer.fromString(applyEdits(manifestText, removeProperty(manifestText, ['__metadata'], formatting))));
++		await this.extensionManagementService.installFromLocation(target);
++		return undefined;
++	}
++}
+diff --git a/src/vs/workbench/test/electron-browser/workbenchTestServices.ts b/src/vs/workbench/test/electron-browser/workbenchTestServices.ts
+index 6e5569a..7fdb605 100644
+--- a/src/vs/workbench/test/electron-browser/workbenchTestServices.ts
++++ b/src/vs/workbench/test/electron-browser/workbenchTestServices.ts
+@@ -105,6 +105,10 @@ export class TestNativeHostService implements INativeHostService {
+ 	async notifyProjectIdle(): Promise<void> { }
+ 	async addProjectWindow(): Promise<void> { }
+ 	async selectProjectWindow(): Promise<void> { }
++	async addProjectFolders(): Promise<number> { return 0; }
++	async getEditorImportSources(): Promise<[]> { return []; }
++	async readEditorImport(): Promise<never> { throw new Error('not implemented'); }
++	async claimEditorImportOffer(): Promise<boolean> { return false; }
+ 
+ 	openWindow(options?: IOpenEmptyWindowOptions): Promise<void>;
+ 	openWindow(toOpen: IWindowOpenable[], options?: IOpenWindowOptions): Promise<void>;
+diff --git a/src/vs/workbench/workbench.desktop.main.ts b/src/vs/workbench/workbench.desktop.main.ts
+index 5278709..fddd6d6 100644
+--- a/src/vs/workbench/workbench.desktop.main.ts
++++ b/src/vs/workbench/workbench.desktop.main.ts
+@@ -221,6 +221,9 @@ import './contrib/keybindingsExport/electron-browser/keybindingsExport.contribut
+ // System-wide (OS global) Keybindings
+ import './contrib/keybindings/electron-browser/systemWideKeybindings.contribution.js';
+ 
++// Import from other editors
++import './contrib/editorImport/electron-browser/editorImport.contribution.js';
++
+ //#endregion
+ 
+ 
