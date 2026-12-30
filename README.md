@@ -5,6 +5,7 @@
    <p><b>All your projects in one editor window.</b></p>
    <p>
       <a href="#what-it-adds">What it adds</a> ·
+      <a href="#install">Install</a> ·
       <a href="#measured">Measured</a> ·
       <a href="#limits">Limits</a> ·
       <a href="#build">Build</a> ·
@@ -19,6 +20,34 @@ An unofficial version of [VSCodium](https://github.com/VSCodium/vscodium), based
 - **Projects in the sidebar.** Each project keeps its own files, unsaved edits and terminals. Commands keep running while you work in another project.
 - **Everything comes back.** Quit and reopen, and your projects return with their open files. As in VS Code, running commands stop when you quit.
 - **Import from VS Code.** On first start it offers to bring over your open windows, files, settings, shortcuts and extensions. It also reads VS Code Insiders and Cursor, and never changes the originals.
+
+## <a id="install"></a>Install
+
+These download a ready-made build, so there is nothing to compile.
+
+**Mac, with [Homebrew](https://brew.sh/)**
+
+```bash
+brew install --cask pramodhsurya/tap/vscodium-projects
+```
+
+**Mac, without Homebrew**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Pramodhsurya/vscodium/master/install.sh | bash
+```
+
+**Windows, in PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/Pramodhsurya/vscodium/master/install.ps1 | iex
+```
+
+Or download a file yourself from the [latest release](https://github.com/Pramodhsurya/vscodium/releases/latest).
+
+- **It replaces the original VSCodium** if you have it, because both use the same name and settings.
+- **It is not signed** by Apple or Microsoft. The commands above check the download against its published checksum. If you download a file yourself, your system will warn you the first time: on a Mac, allow it under System Settings > Privacy & Security, and on Windows choose More info > Run anyway.
+- **It does not update itself.** Run the same command again for a newer version, or `brew upgrade --cask vscodium-projects`.
 
 ## <a id="measured"></a>Measured
 
