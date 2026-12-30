@@ -54,6 +54,17 @@ if [[ -n "${CERTIFICATE_OSX_P12_DATA}" ]]; then
   rm "${ZIP_FILE}"
 
   cd ..
+else
+  # without a certificate, the build leaves the app with an incomplete signature,
+  # which macOS reports as damaged once it has been downloaded
+  echo "+ signing without a certificate"
+  find "VSCode-darwin-${VSCODE_ARCH}" -type f \( -name "*.node" -o -name "*.dylib" -o -perm +111 \) | while read -r FILE; do
+    if file -b "${FILE}" | grep -q "Mach-O" && ! codesign --verify "${FILE}" 2> /dev/null; then
+      codesign --force --sign - "${FILE}"
+    fi
+  done
+  codesign --force --deep --sign - "VSCode-darwin-${VSCODE_ARCH}/${APP_NAME}.app"
+  codesign --verify --deep --strict "VSCode-darwin-${VSCODE_ARCH}/${APP_NAME}.app"
 fi
 
 if [[ "${SHOULD_BUILD_ZIP}" != "no" ]]; then

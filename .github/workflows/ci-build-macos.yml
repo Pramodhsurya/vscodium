@@ -89,3 +89,22 @@ jobs:
           path: assets/
           retention-days: 3
         if: env.SHOULD_BUILD == 'yes' && github.event.inputs.generate_assets == 'true'
+
+      - name: Prepare install files
+        run: ./prepare_install_files.sh
+        if: env.SHOULD_BUILD == 'yes' && github.event.inputs.generate_assets == 'true'
+
+      - name: Test the installer
+        run: |
+          mkdir -p "${RUNNER_TEMP}/apps"
+          VSCODIUM_DOWNLOAD_URL="file://${PWD}/dist" VSCODIUM_INSTALL_DIR="${RUNNER_TEMP}/apps" bash ./install.sh
+          "${RUNNER_TEMP}/apps/VSCodium.app/Contents/Resources/app/bin/codium" --version
+        if: env.SHOULD_BUILD == 'yes' && github.event.inputs.generate_assets == 'true'
+
+      - name: Upload install files
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: install-mac-${{ matrix.vscode_arch }}
+          path: dist/
+          retention-days: 3
+        if: env.SHOULD_BUILD == 'yes' && github.event.inputs.generate_assets == 'true'

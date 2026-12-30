@@ -106,9 +106,9 @@ jobs:
         shell: bash
     env:
       BUILD_SOURCEVERSION: ${{ needs.compile.outputs.BUILD_SOURCEVERSION }}
-      MS_COMMIT: ${{ needs.check.outputs.MS_COMMIT }}
-      MS_TAG: ${{ needs.check.outputs.MS_TAG }}
-      RELEASE_VERSION: ${{ needs.check.outputs.RELEASE_VERSION }}
+      MS_COMMIT: ${{ needs.compile.outputs.MS_COMMIT }}
+      MS_TAG: ${{ needs.compile.outputs.MS_TAG }}
+      RELEASE_VERSION: ${{ needs.compile.outputs.RELEASE_VERSION }}
       SHOULD_BUILD_REH: no
       SHOULD_BUILD_REH_WEB: no
       VSCODE_ARCH: ${{ matrix.vscode_arch }}
@@ -162,5 +162,29 @@ jobs:
         with:
           name: bin-${{ matrix.vscode_arch }}
           path: assets/
+          retention-days: 3
+        if: github.event.inputs.generate_assets == 'true'
+
+      - name: Prepare install files
+        run: ./prepare_install_files.sh
+        if: github.event.inputs.generate_assets == 'true'
+
+      - name: Test the installer
+        shell: powershell
+        run: |
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', 'dist' -PassThru
+          Start-Sleep -Seconds 3
+          $env:VSCODIUM_DOWNLOAD_URL = 'http://127.0.0.1:8123'
+          Get-Content -Raw ./install.ps1 | Invoke-Expression
+          Stop-Process -Id $server.Id
+          & "$env:LOCALAPPDATA\Programs\VSCodium\bin\codium.cmd" --version
+          if ($LASTEXITCODE -ne 0) { throw 'The installed app did not start.' }
+        if: github.event.inputs.generate_assets == 'true' && matrix.vscode_arch == 'x64'
+
+      - name: Upload install files
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: install-windows-${{ matrix.vscode_arch }}
+          path: dist/
           retention-days: 3
         if: github.event.inputs.generate_assets == 'true'
