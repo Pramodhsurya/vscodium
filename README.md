@@ -31,11 +31,15 @@ These download a ready-made build, so there is nothing to compile.
 brew install --cask pramodhsurya/tap/vscodium-projects
 ```
 
+Without administrator rights, add `--appdir=~/Applications` to install it for yourself only.
+
 **Mac, without Homebrew**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Pramodhsurya/vscodium/master/install.sh | bash
 ```
+
+Without administrator rights, end it with `| VSCODIUM_INSTALL_DIR=~/Applications bash` instead of `| bash`.
 
 **Windows, in PowerShell**
 
