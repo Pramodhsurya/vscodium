@@ -43,6 +43,8 @@ curl -fsSL https://raw.githubusercontent.com/Pramodhsurya/vscodium/master/instal
 irm https://raw.githubusercontent.com/Pramodhsurya/vscodium/master/install.ps1 | iex
 ```
 
+The Mac commands need an Apple silicon Mac (M1 or later). A build for Intel Macs is not available yet.
+
 Or download a file yourself from the [latest release](https://github.com/Pramodhsurya/vscodium/releases/latest).
 
 - **It replaces the original VSCodium** if you have it, because both use the same name and settings.
@@ -74,7 +76,7 @@ Eight real projects with 26 open files, on an Apple silicon Mac with 32 GB of me
 
 ## <a id="limits"></a>Limits
 
-- Only tested on Apple silicon Macs. The Windows and Linux builds have not been tried.
+- The projects feature has only been tested in use on Apple silicon Macs. The Windows x64 build was only checked by installing it, and the Windows ARM build has not been run. There is no Linux build yet.
 - Source control, tasks, debugging and very large projects have not been tested across several projects yet.
 - Some Microsoft extensions, such as Pylance and Remote SSH, are only licensed for Microsoft's own editors, so the import lists them but does not install them.
 
