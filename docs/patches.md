@@ -8,8 +8,20 @@ Documentation for VSCodium patches applied on top of VS Code.
 
 Start from a clean fork checkout and create an update branch. Fetch the official
 VSCodium repository and merge its stable release changes into that branch. Use
-the incoming `upstream/stable.json` pin and keep
-`patches/82-ui-single-window-projects.patch` in the common patch stack.
+the incoming `upstream/stable.json` pin and keep these two in the common patch stack,
+in this order, since the second builds on the first:
+
+- `patches/82-ui-single-window-projects.patch`: several projects in one window
+- `patches/83-ui-import-from-editors.patch`: import from VS Code
+
+Everything else this fork adds to VS Code itself belongs in a patch of its own too.
+Outside `patches/`, the fork changes files of the original project only in
+`README.md`, `docs/patches.md`, `.github/workflows` and `build/osx/prepare_assets.sh`,
+so those are the only places where a merge can conflict.
+
+As a guide to the effort: against VS Code 1.151.1, eight releases after 1.143.1, a
+three-way merge of both patches left 8 conflicts in 6 files, all in
+`src/vs/platform`.
 
 Use the Node.js version specified in `.nvmrc` and have Git available. Run this
 from the fork root (the checkout path is optional):
